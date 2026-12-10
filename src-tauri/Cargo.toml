@@ -1,0 +1,47 @@
+[package]
+name = "lumen"
+version = "0.1.0"
+description = "Lumen: desktop chat for the local llama-server, with MCP tools"
+authors = ["MadSrei"]
+edition = "2024"
+
+[lib]
+# The `_lib` suffix keeps the lib name distinct from the bin name (cargo issue 8519 on Windows).
+name = "lumen_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-window-state = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "fs"] }
+tokio-util = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "native-tls"] }
+futures-util = "0.3"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+anyhow = "1"
+base64 = "0.22"
+dirs = "6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rmcp = { version = "3.12", default-features = false, features = ["client", "base64", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "z"
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["net"] }
