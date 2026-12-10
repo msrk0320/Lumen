@@ -4,6 +4,8 @@
 import DOMPurify from 'dompurify';
 import { Marked, type Tokens } from 'marked';
 import type { HighlighterCore, LanguageRegistration } from 'shiki/core';
+import { findInlineMathStart, matchDisplayMath, matchInlineMath, renderKatex } from './math';
+import { clearMermaidCache, mermaidTitle } from './mermaid';
 
 type LangModule = { default: LanguageRegistration[] };
 
@@ -109,7 +111,7 @@ export function normLang(lang: string | undefined): string {
 
 /** Languages the artifact panel can show as a live preview. */
 export function previewable(lang: string): boolean {
-  return ['html', 'svg', 'xml'].includes(lang.toLowerCase()) || lang.toLowerCase() === 'markdown';
+  return ['html', 'svg', 'xml', 'mermaid'].includes(lang.toLowerCase()) || lang.toLowerCase() === 'markdown';
 }
 
 function escapeHtml(s: string): string {
@@ -134,15 +136,25 @@ const ICON_COPY =
   '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
 const ICON_EYE =
   '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/></svg>';
+const ICON_CODE =
+  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
 
 function codeBlock(code: string, rawLang: string | undefined, closed: boolean): string {
   const lang = (rawLang ?? '').trim().split(/\s+/)[0];
   const n = normLang(lang);
-  const canPreview = closed && (n === 'html' || (n === 'xml' && /<svg[\s>]/i.test(code)) || lang.toLowerCase() === 'svg');
-  const body = closed ? highlight(code, n) : `<pre class="shiki plain"><code>${escapeHtml(code)}</code></pre>`;
+  const isMermaid = lang.toLowerCase() === 'mermaid';
+  const canPreview = closed && (isMermaid || n === 'html' || (n === 'xml' && /<svg[\s>]/i.test(code)) || lang.toLowerCase() === 'svg');
+  const body =
+    isMermaid && closed
+      ? `<div class="mermaid-stage" data-mermaid-pending="1"><span class="mermaid-loading">Rendering diagram…</span></div>` +
+        `<pre class="shiki plain mermaid-source" hidden><code>${escapeHtml(code)}</code></pre>`
+      : closed
+        ? highlight(code, n)
+        : `<pre class="shiki plain"><code>${escapeHtml(code)}</code></pre>`;
   return (
-    `<div class="codeblock" data-lang="${escapeHtml(lang || 'text')}">` +
+    `<div class="codeblock${isMermaid && closed ? ' mermaid-block' : ''}" data-lang="${escapeHtml(lang || 'text')}">` +
     `<div class="codeblock-head"><span class="lang">${escapeHtml(lang || 'text')}</span>` +
+    (isMermaid && closed ? `<button class="mermaid-toggle" data-act="toggle-mermaid">${ICON_CODE}<span>Code</span></button>` : '') +
     (canPreview ? `<button class="preview" data-act="preview">${ICON_EYE}<span>Preview</span></button>` : '') +
     `<button data-act="copy">${ICON_COPY}<span>Copy</span></button></div>` +
     body +
@@ -152,7 +164,45 @@ function codeBlock(code: string, rawLang: string | undefined, closed: boolean): 
 
 const md = new Marked({ gfm: true, breaks: false });
 let closedFlag = true;
+const onMathReady = () => {
+  cache.clear();
+  notifyHighlightReady();
+};
 md.use({
+  extensions: [
+    {
+      name: 'blockMath',
+      level: 'block',
+      start(src: string) {
+        const m = src.match(/\$\$|\\\[/);
+        return m?.index;
+      },
+      tokenizer(src: string) {
+        const hit = matchDisplayMath(src);
+        if (!hit) return undefined;
+        return { type: 'blockMath', raw: hit.raw, tex: hit.tex };
+      },
+      renderer(token) {
+        return renderKatex(String((token as { tex?: string }).tex ?? ''), true, onMathReady);
+      },
+    },
+    {
+      name: 'inlineMath',
+      level: 'inline',
+      start(src: string) {
+        const idx = findInlineMathStart(src);
+        return idx >= 0 ? idx : undefined;
+      },
+      tokenizer(src: string) {
+        const hit = matchInlineMath(src);
+        if (!hit) return undefined;
+        return { type: 'inlineMath', raw: hit.raw, tex: hit.tex };
+      },
+      renderer(token) {
+        return renderKatex(String((token as { tex?: string }).tex ?? ''), false, onMathReady);
+      },
+    },
+  ],
   renderer: {
     code(token: Tokens.Code) {
       return codeBlock(token.text, token.lang, closedFlag);
@@ -172,13 +222,14 @@ const CACHE_MAX = 400;
 /** Drop cached rendered HTML blocks (e.g., on chat switch or window hide) to keep heap small. */
 export function clearMarkdownCache() {
   cache.clear();
+  clearMermaidCache();
 }
 
 function renderBlock(token: Tokens.Generic | ReturnType<typeof md.lexer>[number], closed: boolean): string {
   closedFlag = closed;
   const html = md.parser([token as never]);
   closedFlag = true;
-  return DOMPurify.sanitize(html, { ADD_ATTR: ['data-act', 'data-lang'] });
+  return DOMPurify.sanitize(html, { ADD_ATTR: ['data-act', 'data-lang', 'data-mermaid-pending', 'aria-hidden', 'hidden'] });
 }
 
 /** A fence that is still being written: no closing ``` yet. */
@@ -240,6 +291,7 @@ export function findArtifact(text: string, minChars = 200): FoundArtifact | null
 }
 
 export function artifactTitle(code: string, lang: string): string {
+  if (lang.toLowerCase() === 'mermaid') return mermaidTitle(code);
   const t = code.match(/<title[^>]*>([^<]{1,80})<\/title>/i)?.[1] ?? code.match(/<h1[^>]*>([^<]{1,80})<\/h1>/i)?.[1];
   return t?.trim() || (lang === 'svg' ? 'SVG image' : 'Web page');
 }

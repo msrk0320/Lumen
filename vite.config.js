@@ -4,9 +4,32 @@ import { sveltekit } from "@sveltejs/kit/vite";
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
+/**
+ * WebView2 (Chromium) always supports woff2, so dropping KaTeX's legacy .woff and .ttf
+ * font fallbacks saves ~800 KB of redundant assets inside the single Lumen.exe binary.
+ */
+function stripLegacyKatexFonts() {
+  return {
+    name: "strip-legacy-katex-fonts",
+    enforce: /** @type {const} */ ("pre"),
+    /**
+     * @param {string} code
+     * @param {string} id
+     */
+    transform(code, id) {
+      const cleanId = id.split("?")[0].replace(/\\/g, "/");
+      if (!cleanId.endsWith("katex/dist/katex.min.css")) return null;
+      return {
+        code: code.replace(/,url\(fonts\/KaTeX_[^)]+\.(?:woff|ttf)\) format\("[^"]+"\)/g, ""),
+        map: null,
+      };
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [sveltekit()],
+  plugins: [stripLegacyKatexFonts(), sveltekit()],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
