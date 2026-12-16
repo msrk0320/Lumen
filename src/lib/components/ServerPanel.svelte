@@ -7,6 +7,8 @@
   import { Tween } from 'svelte/motion';
   import { app } from '$lib/state.svelte';
   import { api } from '$lib/api';
+  import { bytesToGib, vramFraction, vramToneFor } from '$lib/gpu';
+  import type { GpuTelemetry } from '$lib/types';
   import Icon from './Icon.svelte';
   import IconButton from './IconButton.svelte';
 
@@ -103,6 +105,58 @@
 
   const kTok = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(n >= 10 * 1024 ? 0 : 1)}K` : `${Math.round(n)}`);
   const ctxFrac = $derived(s.nCtx ? Math.min(1, ctx.current / s.nCtx) : 0);
+
+  // ---------- GPU VRAM & utilization (polled only while this panel is open) ----------
+
+  let gpu = $state<GpuTelemetry | null>(null);
+  const vramUsedGb = live(() => (gpu?.vramUsedBytes != null ? bytesToGib(gpu.vramUsedBytes) : null));
+  const gpuUtil = live(() => gpu?.utilizationPercent ?? null);
+  const vramTotalGb = $derived(gpu ? bytesToGib(gpu.vramTotalBytes) : 0);
+  const vramFrac = $derived(
+    gpu?.vramUsedBytes != null && vramTotalGb > 0
+      ? vramFraction(vramUsedGb.current, vramTotalGb)
+      : 0,
+  );
+  const vramTone = $derived(vramToneFor(vramFrac));
+
+  $effect(() => {
+    if (!app.serverPanelOpen) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const pollMs = () =>
+      app.server.state === 'ready' || app.server.state === 'starting' ? 1500 : 3000;
+
+    async function refresh() {
+      if (!active || document.hidden) return;
+      try {
+        const next = await api.getGpuTelemetry();
+        if (active) gpu = next;
+      } catch {
+        if (active) gpu = null;
+      }
+    }
+
+    function schedule() {
+      if (!active) return;
+      timer = setTimeout(async () => {
+        await refresh();
+        schedule();
+      }, pollMs());
+    }
+
+    const onVis = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    void refresh().then(schedule);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  });
 
   // ---------- model cards ----------
 
@@ -271,6 +325,52 @@
               <div class="meter" class:warn={ctxFrac > 0.85}><i style:width="{ctxFrac * 100}%"></i></div>
             {/if}
           </div>
+        </section>
+      {/if}
+      {#if gpu}
+        <section class="vram-card" aria-label="GPU memory and utilization" transition:slide={{ duration: 240, easing: cubicOut }}>
+          <div class="vram-head">
+            <span class="vram-gpu" title={gpu.name}>
+              <Icon name="cpu" size={13} />
+              <span>{gpu.name}</span>
+            </span>
+            {#if gpu.utilizationPercent != null}
+              <span class="vram-util tnum" class:active={gpu.utilizationPercent >= 15}>
+                GPU {Math.round(gpuUtil.current)}%
+              </span>
+            {:else}
+              <span class="vram-tag">VRAM</span>
+            {/if}
+          </div>
+
+          {#if gpu.vramUsedBytes != null}
+            <div class="vram-nums tnum">
+              <span class="vram-readout">
+                <b>{vramUsedGb.current.toFixed(1)}</b>
+                <span class="vram-of">/ {vramTotalGb.toFixed(1)} GB</span>
+              </span>
+              <span class="vram-pct">{Math.round(vramFrac * 100)}%</span>
+            </div>
+            <div
+              class="vram-track"
+              role="meter"
+              aria-label="GPU VRAM used"
+              aria-valuemin={0}
+              aria-valuemax={Number(vramTotalGb.toFixed(1))}
+              aria-valuenow={Number(vramUsedGb.current.toFixed(1))}
+              aria-valuetext="{vramUsedGb.current.toFixed(1)} of {vramTotalGb.toFixed(1)} GB"
+            >
+              <i class="vram-fill {vramTone}" style:width="{vramFrac * 100}%"></i>
+            </div>
+          {:else}
+            <div class="vram-nums tnum">
+              <span class="vram-readout">
+                <b>{vramTotalGb.toFixed(1)} GB</b>
+                <span class="vram-of">dedicated VRAM</span>
+              </span>
+              <span class="vram-tag">DXGI</span>
+            </div>
+          {/if}
         </section>
       {/if}
       <section class="models" aria-label="Models">
@@ -643,6 +743,108 @@
   }
   .meter.warn i {
     background: var(--amber);
+  }
+
+  /* ---------- liquid-glass GPU VRAM meter ---------- */
+  .vram-card {
+    padding: 11px 14px 12px;
+    border-radius: var(--radius-md);
+    background: var(--glass);
+    box-shadow: var(--glass-rim);
+  }
+  .vram-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .vram-gpu {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+  .vram-gpu span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .vram-util,
+  .vram-tag {
+    flex: none;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 650;
+    background: var(--glass-flat);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--ink-3);
+  }
+  .vram-util.active {
+    background: var(--ember-soft);
+    box-shadow: inset 0 0 0 1px var(--ember-line);
+    color: var(--ember-text);
+  }
+  .vram-nums {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .vram-readout {
+    font-size: 14px;
+    color: var(--ink);
+  }
+  .vram-readout b {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .vram-of {
+    margin-left: 3px;
+    font-size: 12.5px;
+    color: var(--ink-3);
+  }
+  .vram-pct {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--ink-2);
+  }
+  .vram-track {
+    margin-top: 8px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--track);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.14);
+    overflow: hidden;
+  }
+  .vram-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    transition: width 0.35s var(--ease-out), background 0.3s;
+  }
+  .vram-fill.ok {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--green) 80%, var(--blue)), var(--green));
+  }
+  .vram-fill.warn {
+    background: linear-gradient(90deg, var(--amber), var(--ember));
+  }
+  .vram-fill.hot {
+    background: linear-gradient(90deg, var(--ember), var(--red));
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .vram-fill {
+      transition: none;
+    }
   }
 
   /* ---------- idle notice (under the status line) ---------- */

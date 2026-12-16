@@ -1,4 +1,5 @@
 mod chat;
+mod gpu;
 mod mcp;
 mod model;
 mod server;
@@ -413,6 +414,11 @@ async fn detect_environment(state: State<'_, AppState>) -> R<DetectedEnvironment
 #[tauri::command]
 fn get_hardware_info() -> HardwareInfo {
     setup::detect_hardware()
+}
+
+#[tauri::command]
+async fn get_gpu_telemetry() -> Option<gpu::GpuTelemetry> {
+    tokio::task::spawn_blocking(gpu::probe_gpu).await.ok().flatten()
 }
 
 #[tauri::command]
@@ -1051,6 +1057,7 @@ pub fn run() {
             refresh_remote_models,
             detect_environment,
             get_hardware_info,
+            get_gpu_telemetry,
             list_starter_models,
             setup_local_ai,
             cancel_setup,

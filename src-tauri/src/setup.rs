@@ -1,5 +1,5 @@
 //! Zero-friction setup helpers for first-time users:
-//! - Hardware detection (system RAM + optional NVIDIA GPU VRAM via nvml.dll)
+//! - Hardware detection (system RAM + GPU VRAM via `crate::gpu`)
 //! - 1-click download & extraction of official `llama.cpp` Windows binaries (`vulkan` / `cuda` / `cpu`)
 //! - 1-click starter GGUF model downloads from Hugging Face with resume & progress events.
 use crate::model::ModelInfo;
@@ -7,7 +7,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
-use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -106,7 +105,7 @@ pub fn starter_models() -> Vec<StarterModel> {
     ]
 }
 
-// ---------- Hardware detection (Win32 RAM + optional nvml.dll GPU probe) ----------
+// ---------- Hardware detection (Win32 RAM + crate::gpu probe) ----------
 
 #[repr(C)]
 struct MemoryStatusEx {
@@ -121,19 +120,9 @@ struct MemoryStatusEx {
     ull_avail_extended_virtual: u64,
 }
 
-#[repr(C)]
-struct NvmlMemory {
-    total: u64,
-    free: u64,
-    used: u64,
-}
-
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
-    fn LoadLibraryA(name: *const u8) -> isize;
-    fn GetProcAddress(module: isize, name: *const u8) -> *const c_void;
-    fn FreeLibrary(module: isize) -> i32;
 }
 
 fn system_ram_gb() -> f64 {
@@ -146,68 +135,13 @@ fn system_ram_gb() -> f64 {
     }
 }
 
-fn probe_nvidia_nvml() -> Option<(String, f64)> {
-    let lib = unsafe { LoadLibraryA(c"nvml.dll".as_ptr().cast()) };
-    if lib == 0 {
-        return None;
-    }
-    let res = (|| -> Option<(String, f64)> {
-        type InitFn = unsafe extern "C" fn() -> i32;
-        type ShutdownFn = unsafe extern "C" fn() -> i32;
-        type GetByIdxFn = unsafe extern "C" fn(u32, *mut usize) -> i32;
-        type GetNameFn = unsafe extern "C" fn(usize, *mut u8, u32) -> i32;
-        type GetMemFn = unsafe extern "C" fn(usize, *mut NvmlMemory) -> i32;
-
-        let sym = |name: &std::ffi::CStr| -> *const c_void {
-            unsafe { GetProcAddress(lib, name.as_ptr().cast()) }
-        };
-        let p_init = sym(c"nvmlInit_v2");
-        let p_shut = sym(c"nvmlShutdown");
-        let p_dev = sym(c"nvmlDeviceGetHandleByIndex_v2");
-        let p_name = sym(c"nvmlDeviceGetName");
-        let p_mem = sym(c"nvmlDeviceGetMemoryInfo");
-        if p_init.is_null() || p_shut.is_null() || p_dev.is_null() || p_name.is_null() || p_mem.is_null() {
-            return None;
-        }
-        let init: InitFn = unsafe { std::mem::transmute(p_init) };
-        let shut: ShutdownFn = unsafe { std::mem::transmute(p_shut) };
-        let get_dev: GetByIdxFn = unsafe { std::mem::transmute(p_dev) };
-        let get_name: GetNameFn = unsafe { std::mem::transmute(p_name) };
-        let get_mem: GetMemFn = unsafe { std::mem::transmute(p_mem) };
-
-        if unsafe { init() } != 0 {
-            return None;
-        }
-        let mut dev: usize = 0;
-        let out = if unsafe { get_dev(0, &mut dev) } == 0 {
-            let mut buf = [0u8; 96];
-            let name = if unsafe { get_name(dev, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
-                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                String::from_utf8_lossy(&buf[..len]).into_owned()
-            } else {
-                "NVIDIA GPU".into()
-            };
-            let mut mem = NvmlMemory { total: 0, free: 0, used: 0 };
-            if unsafe { get_mem(dev, &mut mem) } == 0 {
-                Some((name, mem.total as f64 / (1024.0 * 1024.0 * 1024.0)))
-            } else {
-                Some((name, 0.0))
-            }
-        } else {
-            None
-        };
-        unsafe { shut() };
-        out
-    })();
-    unsafe { FreeLibrary(lib) };
-    res
-}
-
 pub fn detect_hardware() -> HardwareInfo {
     let ram_gb = (system_ram_gb() * 10.0).round() / 10.0;
-    let nv = probe_nvidia_nvml();
-    let (gpu_name, vram_gb) = match nv {
-        Some((n, v)) => (Some(n), Some((v * 10.0).round() / 10.0)),
+    let (gpu_name, vram_gb) = match crate::gpu::probe_gpu() {
+        Some(gpu) => {
+            let gb = (crate::gpu::bytes_to_gb(gpu.vram_total_bytes) * 10.0).round() / 10.0;
+            (Some(gpu.name), (gb > 0.0).then_some(gb))
+        }
         None => (None, None),
     };
     let recommended_runtime = "vulkan".to_owned();

@@ -182,6 +182,16 @@ export interface HardwareInfo {
   recommendedModel: string;
 }
 
+export interface GpuTelemetry {
+  name: string;
+  vramUsedBytes: number | null;
+  vramTotalBytes: number;
+  vramUsedPercent: number | null;
+  utilizationPercent: number | null;
+  summary: string;
+  source: 'nvml' | 'dxgi';
+}
+
 export interface StarterModel {
   id: string;
   name: string;

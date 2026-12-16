@@ -2,7 +2,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
-  Attachment, ChatEvent, ConvMeta, Conversation, DetectedEnvironment, Effort, HardwareInfo,
+  Attachment, ChatEvent, ConvMeta, Conversation, DetectedEnvironment, Effort, GpuTelemetry, HardwareInfo,
   ImportResult, McpServerConfig, McpServerView, ModelInfo, Policy, Project, SearchHit,
   ServerEvent, ServerStatus, Settings, SetupProgress, StarterModel,
 } from './types';
@@ -41,6 +41,7 @@ export const api = {
   refreshRemoteModels: () => invoke<ModelInfo[]>('refresh_remote_models'),
   detectEnvironment: () => invoke<DetectedEnvironment>('detect_environment'),
   getHardwareInfo: () => invoke<HardwareInfo>('get_hardware_info'),
+  getGpuTelemetry: () => invoke<GpuTelemetry | null>('get_gpu_telemetry'),
   listStarterModels: () => invoke<StarterModel[]>('list_starter_models'),
   setupLocalAi: (runtimeVariant: 'vulkan' | 'cuda' | 'cpu', modelId: string) =>
     invoke<ModelInfo[]>('setup_local_ai', { runtimeVariant, modelId }),
