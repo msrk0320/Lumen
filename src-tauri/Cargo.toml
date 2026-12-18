@@ -33,6 +33,9 @@ anyhow = "1"
 base64 = "0.22"
 dirs = "6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+lopdf = "0.42"
+pdf-extract = "0.12"
 rmcp = { version = "3.12", default-features = false, features = ["client", "base64", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 
 [profile.release]

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fade } from 'svelte/transition';
   import { app } from '$lib/state.svelte';
-  import { fmtBytes } from '$lib/time';
+  import { attachmentEstimate } from '$lib/time';
   import type { UserMsg } from '$lib/types';
   import Icon from '../Icon.svelte';
   import IconButton from '../IconButton.svelte';
@@ -58,7 +58,7 @@
         {#if a.kind === 'image' && a.dataUrl}
           <img class="thumb" src={a.dataUrl} alt={a.name} />
         {:else}
-          <span class="file"><Icon name="file-text" size={15} /> <span class="fname">{a.name}</span> <span class="muted">{fmtBytes(a.size)}</span></span>
+          <span class="file"><Icon name="file-text" size={15} /> <span class="fname">{a.name}</span> <span class="muted">{attachmentEstimate(a.kind, a.text?.length, a.size)}</span></span>
         {/if}
       {/each}
     </div>

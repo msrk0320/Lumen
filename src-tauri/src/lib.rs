@@ -1,4 +1,5 @@
 mod chat;
+mod documents;
 mod gpu;
 mod mcp;
 mod model;
@@ -6,7 +7,6 @@ mod server;
 mod setup;
 mod store;
 
-use base64::Engine;
 use chat::{ChatEngine, ChatEvent};
 use mcp::McpHost;
 use model::*;
@@ -549,57 +549,20 @@ struct ReadFiles {
     skipped: Vec<String>,
 }
 
-const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
-
-fn image_mime(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        _ => return None,
+#[tauri::command]
+async fn read_files(paths: Vec<String>) -> R<ReadFiles> {
+    tokio::task::spawn_blocking(move || {
+        let mut out = ReadFiles { files: Vec::new(), skipped: Vec::new() };
+        for p in paths {
+            match documents::read_attachment(Path::new(&p)) {
+                Ok(a) => out.files.push(a),
+                Err(msg) => out.skipped.push(msg),
+            }
+        }
+        out
     })
-}
-
-fn read_one(path: &Path) -> Result<Attachment, String> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let meta = std::fs::metadata(path).map_err(|err| format!("{name}: {err}"))?;
-    if meta.is_dir() {
-        return Err(format!("{name}: folders cannot be attached"));
-    }
-    let size = meta.len();
-    let path_str = Some(path.to_string_lossy().into_owned());
-    if let Some(mime) = image_mime(path) {
-        if size > MAX_IMAGE_BYTES {
-            return Err(format!("{name}: image is larger than 12 MB"));
-        }
-        let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
-        let data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-        return Ok(Attachment { name, kind: "image".into(), data_url: Some(data_url), size, path: path_str, ..Default::default() });
-    }
-    if size > MAX_TEXT_BYTES {
-        return Err(format!("{name}: larger than 2 MB (too big for the model's context)"));
-    }
-    let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not a text file"))?;
-    if text.contains('\0') {
-        return Err(format!("{name}: not a text file"));
-    }
-    Ok(Attachment { name, kind: "text".into(), text: Some(text), size, path: path_str, ..Default::default() })
-}
-
-#[tauri::command(async)]
-fn read_files(paths: Vec<String>) -> ReadFiles {
-    let mut out = ReadFiles { files: Vec::new(), skipped: Vec::new() };
-    for p in paths {
-        match read_one(Path::new(&p)) {
-            Ok(a) => out.files.push(a),
-            Err(msg) => out.skipped.push(msg),
-        }
-    }
-    out
+    .await
+    .map_err(e)
 }
 
 #[tauri::command(async)]

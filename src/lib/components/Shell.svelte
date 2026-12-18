@@ -278,7 +278,7 @@
       <div class="drop-card glass-strong">
         <Icon name="paperclip" size={26} animate />
         <span>Drop files to attach</span>
-        <span class="muted">Text, code and images</span>
+        <span class="muted">Text, code, PDF/DOCX/XLSX/CSV, and images</span>
       </div>
     </div>
   {/if}

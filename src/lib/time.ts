@@ -26,6 +26,28 @@ export function fmtTokens(n: number): string {
   return `${n}`;
 }
 
+export function fmtChars(n: number): string {
+  const safe = Math.max(0, Math.round(n));
+  if (safe >= 10_000) return `${Math.round(safe / 1000)}K chars`;
+  if (safe >= 1000) return `${(safe / 1000).toFixed(1)}K chars`;
+  return `${safe} chars`;
+}
+
+export function estimateTokensFromChars(chars: number): number {
+  return Math.max(0, Math.round(chars / 4));
+}
+
+export function attachmentEstimate(
+  kind: 'text' | 'image',
+  textLength: number | null | undefined,
+  sizeBytes: number,
+): string {
+  if (kind === 'text' && textLength != null) {
+    return `${fmtChars(textLength)} · ~${fmtTokens(estimateTokensFromChars(textLength))} tok`;
+  }
+  return fmtBytes(sizeBytes);
+}
+
 export function fmtBytes(n: number): string {
   if (n >= 1_048_576) return `${(n / 1_048_576).toFixed(1)} MB`;
   if (n >= 1024) return `${Math.round(n / 1024)} KB`;

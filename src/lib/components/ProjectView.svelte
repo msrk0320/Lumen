@@ -7,6 +7,7 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { app } from '$lib/state.svelte';
   import { api } from '$lib/api';
+  import { estimateTokensFromChars, fmtChars } from '$lib/time';
   import type { Project } from '$lib/types';
   import Icon from './Icon.svelte';
   import IconButton from './IconButton.svelte';
@@ -134,7 +135,7 @@
       const { files, skipped } = await api.readFiles(picked);
 
       const images = files.filter((f) => f.kind === 'image').map((f) => f.name);
-      if (images.length) app.toast(`Knowledge takes text files only, so these images were left out: ${images.join(', ')}`, 'info', 7000);
+      if (images.length) app.toast(`Knowledge takes text or document files (PDF, DOCX, XLSX, CSV) only, so these images were left out: ${images.join(', ')}`, 'info', 7000);
       if (skipped.length) app.toast(`Skipped: ${skipped.join(' · ')}`, 'error', 8000);
 
       const text = files.filter((f) => f.kind === 'text');
@@ -158,7 +159,7 @@
     if (project) save(project.id, { files: project.files.filter((f) => f.name !== name) });
   }
 
-  const tokens = $derived(Math.round((project?.files.reduce((n, f) => n + (f.text?.length ?? 0), 0) ?? 0) / 4));
+  const tokens = $derived(project?.files.reduce((n, f) => n + estimateTokensFromChars(f.text?.length ?? 0), 0) ?? 0);
   const ctxSize = $derived(app.server.nCtx ?? 131072);
   const heavy = $derived(tokens > WARN_TOKENS);
   const promptTps = $derived(app.modelInfo?.promptTps ?? 0);
@@ -282,14 +283,14 @@
           </div>
 
           {#if project.files.length === 0}
-            <p class="empty">Nothing here yet. Add notes, specs or code and every chat in this project can read them.</p>
+            <p class="empty">Nothing here yet. Add notes, specs, code, or PDF/DOCX/XLSX/CSV documents and every chat in this project can read them.</p>
           {:else}
             <ul class="files">
               {#each project.files as f (f.name)}
                 <li class="file" animate:flip={{ duration: 260, easing: cubicOut }} out:slide={{ duration: 200, easing: cubicOut }} in:fly={{ y: -6, duration: 240, easing: cubicOut }}>
                   <Icon name="file-text" size={17} class="ficon" />
                   <span class="fname">{f.name}</span>
-                  <span class="fmeta tnum">{fmtSize(f.size)} · ~{fmtTok(Math.round((f.text?.length ?? 0) / 4))} tok</span>
+                  <span class="fmeta tnum">{fmtSize(f.size)} · {fmtChars(f.text?.length ?? 0)} · ~{fmtTok(estimateTokensFromChars(f.text?.length ?? 0))} tok</span>
                   <IconButton icon="x" label="Remove {f.name}" size="sm" tipPos="left" onclick={() => removeFile(f.name)} />
                 </li>
               {/each}

@@ -6,7 +6,8 @@
   import { api } from '$lib/api';
   import { liquid } from '$lib/glass';
   import { app } from '$lib/state.svelte';
-  import { fmtBytes, fmtTokens } from '$lib/time';
+  import { attachmentEstimate } from '$lib/time';
+  import { fmtTokens } from '$lib/time';
   import type { Attachment, Effort } from '$lib/types';
   import Icon from './Icon.svelte';
   import IconButton from './IconButton.svelte';
@@ -192,7 +193,7 @@
             {/if}
             <span class="meta">
               <span class="fname">{a.name}</span>
-              <span class="size">{a.kind === 'text' && a.text ? `${fmtTokens(Math.round(a.text.length / 4))} tokens` : fmtBytes(a.size)}</span>
+              <span class="size">{attachmentEstimate(a.kind, a.text?.length, a.size)}</span>
             </span>
             <button class="x" aria-label="Remove {a.name}" onclick={() => app.pending.splice(i, 1)}><Icon name="x" size={12} /></button>
           </div>
@@ -507,7 +508,7 @@
     display: flex;
     align-items: center;
     gap: 9px;
-    max-width: 240px;
+    max-width: 260px;
     height: 48px;
     padding: 6px 30px 6px 6px;
     border-radius: 13px;
@@ -545,6 +546,9 @@
   .size {
     font-size: 11.5px;
     color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .x {
     position: absolute;
