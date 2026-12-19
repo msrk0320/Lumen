@@ -21,7 +21,7 @@
   let { msg, live, isLast, phase }: Props = $props();
   let copied = $state(false);
 
-  const modelName = $derived(app.catalog.find((m) => m.id === msg.model)?.name ?? msg.model);
+  const modelName = $derived(app.allModels.find((m) => m.id === msg.model)?.name ?? msg.model);
   const fullText = $derived(msg.steps.filter((s) => s.type === 'text').map((s) => (s as { text: string }).text).join('\n\n'));
   const lastStep = $derived(msg.steps.at(-1));
   const artifact = $derived(live ? null : findArtifact(fullText));
@@ -31,7 +31,7 @@
   const waiting = $derived.by(() => {
     if (!live) return null;
     if (phase === 'server') {
-      const name = app.catalog.find((m) => m.id === msg.model)?.name ?? 'the model';
+      const name = app.allModels.find((m) => m.id === msg.model)?.name ?? 'the model';
       return { text: app.server.state === 'stopping' ? 'Switching models…' : `Starting ${name}…`, progress: null as number | null };
     }
     const streaming = lastStep && ((lastStep.type === 'text' && phase === 'writing') || (lastStep.type === 'thinking' && phase === 'thinking') || (lastStep.type === 'tool' && phase === 'tool'));

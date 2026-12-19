@@ -3,6 +3,7 @@ mod documents;
 mod gpu;
 mod mcp;
 mod model;
+mod providers;
 mod server;
 mod setup;
 mod store;
@@ -98,20 +99,21 @@ fn is_dir_writable(dir: &Path) -> bool {
 }
 
 fn server_config_from(settings: &Settings, data_dir: &Path) -> ServerConfig {
-    let base_url = if settings.api_base_url.trim().is_empty() {
-        "http://127.0.0.1:8080".into()
-    } else {
-        settings.api_base_url.trim().to_owned()
-    };
+    let local_url = settings
+        .providers
+        .iter()
+        .find(|p| p.mode == "managed")
+        .map(|p| p.base_url.trim())
+        .filter(|u| !u.is_empty())
+        .unwrap_or("http://127.0.0.1:8080");
     let log_path = if settings.server_log_path.trim().is_empty() {
         data_dir.join("llama-server.log")
     } else {
         PathBuf::from(settings.server_log_path.trim())
     };
     ServerConfig {
-        backend_mode: if settings.backend_mode == "external" { "external".into() } else { "managed".into() },
-        base_url,
-        api_key: settings.api_key.clone(),
+        base_url: local_url.to_owned(),
+        api_key: String::new(),
         llama_server_path: settings.llama_server_path.clone(),
         llama_extra_args: settings.llama_extra_args.clone(),
         log_path,
@@ -165,13 +167,14 @@ fn set_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) 
         }
         return Err(e(err));
     }
-    state.server.set_idle_minutes(settings.idle_stop_minutes);
-    state.server.configure(server_config_from(&settings, &state.data_dir));
+    let saved = state.store.settings();
+    state.server.set_idle_minutes(saved.idle_stop_minutes);
+    state.server.configure(server_config_from(&saved, &state.data_dir));
     let server = state.server.clone();
     tauri::async_runtime::spawn(async move {
         server.refresh().await;
     });
-    Ok(settings)
+    Ok(saved)
 }
 
 // ---------- conversations ----------
@@ -193,6 +196,7 @@ fn update_conversation(state: State<'_, AppState>, conv: Conversation) -> R<Conv
     let mut stored = state.store.get_conversation(&conv.id).map_err(e)?;
     stored.title = conv.title;
     stored.pinned = conv.pinned;
+    stored.provider_id = conv.provider_id;
     stored.model = conv.model;
     stored.effort = conv.effort;
     stored.mcp_off = conv.mcp_off;
@@ -232,6 +236,8 @@ fn spawn_turn(state: &AppState, conv_id: String) -> R<()> {
 #[serde(rename_all = "camelCase")]
 struct NewChat {
     project_id: Option<String>,
+    #[serde(default)]
+    provider_id: String,
     model: String,
     effort: String,
     mcp_off: Vec<String>,
@@ -248,6 +254,7 @@ fn start_chat(state: State<'_, AppState>, chat: NewChat) -> R<Conversation> {
         created_at: now,
         updated_at: now,
         project_id: chat.project_id,
+        provider_id: if chat.provider_id.is_empty() { settings.default_provider } else { chat.provider_id },
         model: if chat.model.is_empty() { settings.default_model } else { chat.model },
         effort: if chat.effort.is_empty() { settings.default_effort } else { chat.effort },
         mcp_off: chat.mcp_off,
@@ -354,7 +361,7 @@ fn delete_project(state: State<'_, AppState>, id: String) -> R<()> {
 
 #[tauri::command]
 fn server_catalog(state: State<'_, AppState>) -> Vec<ModelInfo> {
-    state.server.catalog()
+    state.server.local_catalog()
 }
 
 #[tauri::command]
@@ -402,7 +409,50 @@ fn scan_gguf_folder(state: State<'_, AppState>, folder: String) -> R<Vec<ModelIn
 }
 
 #[tauri::command]
+async fn refresh_provider_models(state: State<'_, AppState>, provider_id: String) -> R<Settings> {
+    let profile = state
+        .store
+        .settings()
+        .providers
+        .into_iter()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| format!("Unknown provider: {provider_id}"))?;
+    if profile.mode != "external" {
+        return Ok(state.store.settings());
+    }
+    let models = state.server.fetch_provider_models(&profile).await.map_err(e)?;
+    let mut settings = state.store.settings();
+    if let Some(slot) = settings.providers.iter_mut().find(|p| p.id == provider_id) {
+        slot.models = models.clone();
+    }
+    if settings.default_provider == provider_id
+        && !models.is_empty()
+        && (settings.default_model.trim().is_empty()
+            || !models.iter().any(|m| m.id == settings.default_model))
+    {
+        settings.default_model = models[0].id.clone();
+    }
+    state.store.set_settings(&settings).map_err(e)?;
+    Ok(state.store.settings())
+}
+
+#[tauri::command]
 async fn refresh_remote_models(state: State<'_, AppState>) -> R<Vec<ModelInfo>> {
+    let settings = state.store.settings();
+    if let Some(profile) = settings
+        .providers
+        .iter()
+        .find(|p| p.id == settings.default_provider && p.mode == "external")
+        .cloned()
+    {
+        let models = state.server.fetch_provider_models(&profile).await.map_err(e)?;
+        let mut updated = state.store.settings();
+        if let Some(slot) = updated.providers.iter_mut().find(|p| p.id == profile.id) {
+            slot.models = models.clone();
+        }
+        state.store.set_settings(&updated).map_err(e)?;
+        return Ok(models);
+    }
     state.server.refresh_remote_models().await.map_err(e)
 }
 
@@ -467,12 +517,19 @@ async fn setup_local_ai(
         .map_err(e)?;
 
     settings.backend_mode = "managed".into();
+    settings.default_provider = "local".into();
+    if let Some(local) = settings.providers.iter_mut().find(|p| p.id == "local") {
+        local.enabled = true;
+    } else {
+        settings.providers.insert(0, ProviderProfile::local_default());
+    }
     settings.llama_server_path = exe_path.to_string_lossy().into_owned();
     if settings.models_dir.trim().is_empty() {
         settings.models_dir = models_dir.to_string_lossy().into_owned();
     }
     settings.default_model = model.id.clone();
     state.store.set_settings(&settings).map_err(e)?;
+    let settings = state.store.settings();
     state.server.configure(server_config_from(&settings, &state.data_dir));
 
     let mut models: Vec<ModelInfo> = state
@@ -1017,6 +1074,7 @@ pub fn run() {
             server_log_tail,
             save_models,
             scan_gguf_folder,
+            refresh_provider_models,
             refresh_remote_models,
             detect_environment,
             get_hardware_info,

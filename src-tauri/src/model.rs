@@ -12,6 +12,37 @@ pub fn new_id() -> String {
 
 // ---------- settings ----------
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderProfile {
+    pub id: String,
+    pub name: String,
+    /// "llamacpp" | "ollama" | "lmstudio" | "gemini" | "groq" | "openrouter" | "openai" | "anthropic" | "custom"
+    pub kind: String,
+    /// "managed" (local llama-server via .gguf/.bat) | "external" (OpenAI-compatible HTTP endpoint)
+    pub mode: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub enabled: bool,
+    /// Discovered/cached models for external providers (managed local models live in models.json).
+    pub models: Vec<ModelInfo>,
+}
+
+impl ProviderProfile {
+    pub fn local_default() -> Self {
+        Self {
+            id: "local".into(),
+            name: "Local llama.cpp".into(),
+            kind: "llamacpp".into(),
+            mode: "managed".into(),
+            base_url: "http://127.0.0.1:8080".into(),
+            api_key: String::new(),
+            enabled: true,
+            models: Vec::new(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -21,8 +52,12 @@ pub struct Settings {
     /// "light" | "dark" | "system"
     pub theme: String,
     pub animated_background: bool,
+    /// Id of the default provider profile (`providers[*].id`) used for new chats.
+    pub default_provider: String,
     /// Catalog id of the model new chats use.
     pub default_model: String,
+    /// Saved provider profiles (Local llama.cpp, Ollama, LM Studio, Gemini, Groq, OpenRouter, OpenAI, Anthropic, Custom).
+    pub providers: Vec<ProviderProfile>,
     /// "auto" | "off" | "low" | "high" | "max"
     pub default_effort: String,
     /// Start the model server when a message is sent and none is running.
@@ -64,7 +99,9 @@ impl Default for Settings {
             instructions: String::new(),
             theme: "light".into(),
             animated_background: true,
+            default_provider: "local".into(),
             default_model: String::new(),
+            providers: vec![ProviderProfile::local_default()],
             default_effort: "auto".into(),
             auto_start_server: true,
             idle_stop_minutes: 15,
@@ -98,6 +135,7 @@ pub struct ConvMeta {
     pub updated_at: i64,
     pub pinned: bool,
     pub project_id: Option<String>,
+    pub provider_id: String,
     pub model: String,
     pub message_count: usize,
 }
@@ -111,6 +149,8 @@ pub struct Conversation {
     pub updated_at: i64,
     pub pinned: bool,
     pub project_id: Option<String>,
+    /// Provider profile id (`Settings::providers[*].id`). Empty uses legacy/model-matched fallback.
+    pub provider_id: String,
     /// Catalog id.
     pub model: String,
     /// "auto" | "off" | "low" | "high" | "max"
@@ -129,6 +169,7 @@ impl Conversation {
             updated_at: self.updated_at,
             pinned: self.pinned,
             project_id: self.project_id.clone(),
+            provider_id: self.provider_id.clone(),
             model: self.model.clone(),
             message_count: self.messages.len(),
         }
@@ -268,6 +309,8 @@ pub struct ModelInfo {
     pub name: String,
     pub alias: String,
     pub caption: String,
+    /// Provider profile id this model belongs to (`"local"` for managed GGUF/.bat models).
+    pub provider_id: String,
     /// "bat" | "gguf" | "remote" (empty treated as "bat" if `bat` is set, else "gguf" if `gguf_path` is set, else "remote").
     pub kind: String,
     pub bat: String,

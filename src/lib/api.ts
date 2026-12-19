@@ -17,7 +17,7 @@ export const api = {
   deleteConversation: (id: string) => invoke<void>('delete_conversation', { id }),
   searchConversations: (query: string) => invoke<SearchHit[]>('search_conversations', { query }),
 
-  startChat: (chat: { projectId: string | null; model: string; effort: Effort; mcpOff: string[]; text: string; attachments: Attachment[] }) =>
+  startChat: (chat: { projectId: string | null; providerId: string; model: string; effort: Effort; mcpOff: string[]; text: string; attachments: Attachment[] }) =>
     invoke<Conversation>('start_chat', { chat }),
   sendMessage: (convId: string, text: string, attachments: Attachment[]) =>
     invoke<Conversation>('send_message', { convId, text, attachments }),
@@ -38,6 +38,7 @@ export const api = {
   serverLogTail: () => invoke<string>('server_log_tail'),
   saveModels: (models: ModelInfo[]) => invoke<ModelInfo[]>('save_models', { models }),
   scanGgufFolder: (folder: string) => invoke<ModelInfo[]>('scan_gguf_folder', { folder }),
+  refreshProviderModels: (providerId: string) => invoke<Settings>('refresh_provider_models', { providerId }),
   refreshRemoteModels: () => invoke<ModelInfo[]>('refresh_remote_models'),
   detectEnvironment: () => invoke<DetectedEnvironment>('detect_environment'),
   getHardwareInfo: () => invoke<HardwareInfo>('get_hardware_info'),

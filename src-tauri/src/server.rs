@@ -3,7 +3,7 @@
 //!
 //! Everything reports through the [`Emit`] callback. [`ServerControl::spawn_tasks`] and every
 //! `async` method need a running tokio runtime.
-use crate::model::{DetectedEndpoint, DetectedEnvironment, DetectedFolder, LogStats, ModelInfo, ServerEvent, ServerStatus, now_ms};
+use crate::model::{DetectedEndpoint, DetectedEnvironment, DetectedFolder, LogStats, ModelInfo, ProviderProfile, ServerEvent, ServerStatus, now_ms};
 use anyhow::{Context, Result, anyhow, bail};
 use regex::{Captures, Regex};
 use serde_json::Value;
@@ -44,8 +44,6 @@ const ADMIN_MESSAGE: &str =
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
-    /// "managed" (local llama-server via .gguf or .bat) | "external" (Ollama, LM Studio, OpenAI-compatible).
-    pub backend_mode: String,
     pub base_url: String,
     pub api_key: String,
     pub llama_server_path: String,
@@ -57,7 +55,6 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            backend_mode: "managed".into(),
             base_url: "http://127.0.0.1:8080".into(),
             api_key: String::new(),
             llama_server_path: String::new(),
@@ -95,7 +92,6 @@ pub struct ServerControl {
     cfg: Mutex<ServerConfig>,
     emit: Emit,
     catalog: Mutex<Vec<ModelInfo>>,
-    remote_catalog: Mutex<Vec<ModelInfo>>,
     http: reqwest::Client,
     job: Option<JobObject>,
     app_hidden: AtomicBool,
@@ -122,7 +118,6 @@ impl ServerControl {
             cfg: Mutex::new(cfg),
             emit,
             catalog: Mutex::new(catalog),
-            remote_catalog: Mutex::new(Vec::new()),
             http,
             job: JobObject::new(),
             app_hidden: AtomicBool::new(false),
@@ -150,10 +145,6 @@ impl ServerControl {
         *lock(&self.catalog) = models;
     }
 
-    pub fn is_external(&self) -> bool {
-        lock(&self.cfg).backend_mode == "external"
-    }
-
     /// Tells the background loops whether the UI is hidden in the tray so idle polling backs off.
     pub fn set_app_hidden(&self, hidden: bool) {
         self.app_hidden.store(hidden, Ordering::Relaxed);
@@ -167,7 +158,7 @@ impl ServerControl {
             this.poll_interval()
         });
         self.spawn_loop(|this| async move {
-            if !this.is_external() && (this.process_present() || lock(&this.state).log_reset) {
+            if this.process_present() || lock(&this.state).log_reset {
                 this.tail_log();
                 LOG_INTERVAL
             } else if this.app_hidden.load(Ordering::Relaxed) {
@@ -177,9 +168,7 @@ impl ServerControl {
             }
         });
         self.spawn_loop(|this| async move {
-            if !this.is_external() {
-                this.stop_if_idle().await;
-            }
+            this.stop_if_idle().await;
             IDLE_CHECK_INTERVAL
         });
     }
@@ -198,36 +187,74 @@ impl ServerControl {
         });
     }
 
+    pub fn local_catalog(&self) -> Vec<ModelInfo> {
+        lock(&self.catalog)
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                if m.provider_id.is_empty() {
+                    m.provider_id = "local".into();
+                }
+                m
+            })
+            .collect()
+    }
+
     pub fn catalog(&self) -> Vec<ModelInfo> {
-        if self.is_external() {
-            let remote = lock(&self.remote_catalog).clone();
-            if !remote.is_empty() {
-                return remote;
-            }
+        self.local_catalog()
+    }
+
+    /// Fetches `/v1/models` from a saved external provider profile.
+    pub async fn fetch_provider_models(&self, profile: &ProviderProfile) -> Result<Vec<ModelInfo>> {
+        let base = normalize_base_url(&profile.base_url);
+        if base.is_empty() {
+            bail!("Enter a provider URL first.");
         }
-        lock(&self.catalog).clone()
+        let url = endpoint_url(&profile.base_url, "/models");
+        let mut req = self.http.get(&url).timeout(Duration::from_secs(8));
+        let key = profile.api_key.trim();
+        if crate::providers::is_anthropic(&profile.kind, &profile.base_url) {
+            req = req.header("anthropic-version", "2023-06-01");
+            if !key.is_empty() {
+                req = req.header("x-api-key", key);
+            }
+        } else if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("Could not reach {url}"))?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| format!("HTTP {code}"));
+            bail!("{url} returned {msg}");
+        }
+        let json: Value = resp.json().await.context("Invalid /v1/models JSON")?;
+        let mut models = parse_remote_models_for(&profile.id, &profile.name, &json, &base);
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(models)
     }
 
     /// Fetches `/v1/models` from the configured external endpoint and updates the remote catalog.
     pub async fn refresh_remote_models(&self) -> Result<Vec<ModelInfo>> {
         let cfg = lock(&self.cfg).clone();
-        let base = normalize_base_url(&cfg.base_url);
-        let url = endpoint_url(&cfg.base_url, "/models");
-        let mut req = self.http.get(&url).timeout(Duration::from_secs(5));
-        if !cfg.api_key.trim().is_empty() {
-            req = req.bearer_auth(cfg.api_key.trim());
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("Could not reach {url}"))?
-            .error_for_status()
-            .with_context(|| format!("Server returned an error for {url}"))?;
-        let json: Value = resp.json().await.context("Invalid /v1/models JSON")?;
-        let models = parse_remote_models(&json, &base);
-        *lock(&self.remote_catalog) = models.clone();
-        self.refresh().await;
-        Ok(models)
+        let (id, name, kind) = crate::providers::infer_provider_identity(&cfg.base_url);
+        let profile = ProviderProfile {
+            id: id.into(),
+            name,
+            kind: kind.into(),
+            mode: "external".into(),
+            base_url: cfg.base_url,
+            api_key: cfg.api_key,
+            enabled: true,
+            models: Vec::new(),
+        };
+        self.fetch_provider_models(&profile).await
     }
 
     /// Probes common local AI runtimes (Ollama, LM Studio, llama-server) and standard GGUF folders
@@ -420,25 +447,6 @@ impl ServerControl {
     /// Looks at the process list and the HTTP endpoints once and updates the status from it.
     pub async fn refresh(&self) {
         let _turn = self.poll_gate.lock().await;
-        if self.is_external() {
-            let cfg = lock(&self.cfg).clone();
-            let base = normalize_base_url(&cfg.base_url);
-            let models_json = self.get_json_url(&endpoint_url(&cfg.base_url, "/models")).await;
-            if let Some(json) = models_json {
-                let models = parse_remote_models(&json, &base);
-                let first_id = models.first().map(|m| m.id.clone());
-                *lock(&self.remote_catalog) = models;
-                let probe = Probe {
-                    ready: true,
-                    alias: first_id,
-                    props: Some(Props { n_ctx: None, vision: true }),
-                };
-                self.update(|s| s.observe(Scan { pid: Some(1), cmd: Vec::new() }, probe));
-            } else {
-                self.update(|s| s.observe(Scan::default(), Probe::default()));
-            }
-            return;
-        }
         let Ok(scan) = tokio::task::spawn_blocking(|| scan_processes(LLAMA_EXE)).await else {
             return;
         };
@@ -507,10 +515,7 @@ impl ServerControl {
     // ---------- starting and stopping (callers hold `op_gate`) ----------
 
     async fn start_locked(&self, model_id: &str) -> Result<()> {
-        if self.is_external() {
-            return Ok(());
-        }
-        let catalog = self.catalog();
+        let catalog = self.local_catalog();
         let model = catalog
             .iter()
             .find(|m| m.id == model_id)
@@ -671,6 +676,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------- catalog, GGUF scanner & remote discovery ----------
 
 fn parse_remote_models(json: &Value, base_url: &str) -> Vec<ModelInfo> {
+    parse_remote_models_for("", "", json, base_url)
+}
+
+fn parse_remote_models_for(
+    provider_id: &str,
+    provider_name: &str,
+    json: &Value,
+    base_url: &str,
+) -> Vec<ModelInfo> {
     let Some(arr) = json.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -680,16 +694,29 @@ fn parse_remote_models(json: &Value, base_url: &str) -> Vec<ModelInfo> {
         .split('/')
         .next()
         .unwrap_or(base_url);
+    let cap = if provider_name.trim().is_empty() {
+        format!("External · {host}")
+    } else {
+        format!("{provider_name} · {host}")
+    };
     arr.iter()
-        .filter_map(|item| item.get("id").and_then(Value::as_str))
-        .map(|id| ModelInfo {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            alias: id.to_owned(),
-            caption: format!("External · {host}"),
-            kind: "remote".into(),
-            effort_style: infer_effort_style(id),
-            ..Default::default()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            let name = item
+                .get("display_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id);
+            Some(ModelInfo {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                alias: id.to_owned(),
+                caption: cap.clone(),
+                provider_id: provider_id.to_owned(),
+                kind: "remote".into(),
+                effort_style: infer_effort_style(id),
+                ..Default::default()
+            })
         })
         .collect()
 }
@@ -805,6 +832,7 @@ pub fn scan_gguf_folder(dir: &Path) -> Result<Vec<ModelInfo>> {
             name: clean_stem.replace('_', " "),
             alias: id,
             caption: cap_parts.join(" · "),
+            provider_id: "local".into(),
             kind: "gguf".into(),
             bat: String::new(),
             bat_args: Vec::new(),

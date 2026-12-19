@@ -28,14 +28,38 @@
   let hotTools = $state(false);
   let hotEffort = $state(false);
   let starting = $state(false);
+  let refreshingId = $state<string | null>(null);
+  let modelFilter = $state('');
 
   const running = $derived(app.isRunning);
   const canSend = $derived(!running && (text.trim().length > 0 || app.pending.length > 0));
   const info = $derived(app.modelInfo);
-  const serverHere = $derived(app.server.modelId === app.model);
+  const activeProvider = $derived(app.activeProvider);
+  const isExternal = $derived(activeProvider?.mode === 'external');
+  const serverHere = $derived(!isExternal && app.server.modelId === app.model);
   const modelDot = $derived(
-    serverHere && app.server.state === 'ready' ? 'ready' : serverHere && app.server.state === 'starting' ? 'busy' : app.server.state === 'error' && serverHere ? 'error' : '',
+    isExternal
+      ? (app.model ? 'ready' : '')
+      : serverHere && app.server.state === 'ready'
+        ? 'ready'
+        : serverHere && app.server.state === 'starting'
+          ? 'busy'
+          : app.server.state === 'error' && serverHere
+            ? 'error'
+            : '',
   );
+  const showFilter = $derived(app.allModels.length > 8);
+  const filteredGroups = $derived.by(() => {
+    const q = modelFilter.trim().toLowerCase();
+    return app.groupedModels
+      .map((g) => ({
+        provider: g.provider,
+        models: q
+          ? g.models.filter((m) => m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || g.provider.name.toLowerCase().includes(q))
+          : g.models,
+      }))
+      .filter((g) => (!q && g.provider.enabled) || g.models.length > 0);
+  });
   const thinkingStyle = $derived(info?.effortStyle === 'thinking');
   const efforts = $derived<{ value: Effort; label: string; sub: string }[]>(
     thinkingStyle
@@ -141,9 +165,23 @@
     }
   }
 
-  async function pickModel(id: string) {
+  async function pickModel(providerId: string, modelId: string) {
     menu = null;
-    await app.setChatOption({ model: id });
+    modelFilter = '';
+    await app.setChatOption({ providerId, model: modelId });
+  }
+
+  async function refreshProvider(e: MouseEvent, providerId: string) {
+    e.stopPropagation();
+    if (refreshingId) return;
+    refreshingId = providerId;
+    try {
+      await app.refreshProvider(providerId);
+    } catch (err) {
+      app.fail(err);
+    } finally {
+      refreshingId = null;
+    }
   }
 
   async function startModel(id: string) {
@@ -171,13 +209,13 @@
   }
 
   const placeholder = $derived(
-    app.catalog.length === 0
+    app.allModels.length === 0
       ? 'Connect a model below to start chatting…'
       : app.current
         ? 'Reply…'
         : `Message ${info?.name ?? 'Lumen'}…`,
   );
-  const imageWarning = $derived(app.pending.some((a) => a.kind === 'image') && !(serverHere && app.server.vision));
+  const imageWarning = $derived(app.pending.some((a) => a.kind === 'image') && !isExternal && !(serverHere && app.server.vision));
 </script>
 
 <div class="composer-wrap" class:hero>
@@ -287,45 +325,79 @@
         </span>
       {/if}
 
-      <Popover open={menu === 'model'} onclose={() => (menu = null)} placement={hero ? 'bottom-end' : 'top-end'} width={330}>
+      <Popover open={menu === 'model'} onclose={() => { menu = null; modelFilter = ''; }} placement={hero ? 'bottom-end' : 'top-end'} width={360}>
         {#snippet trigger()}
           <button
             class="chip model"
             class:active={menu === 'model'}
-            onclick={() => (menu = menu === 'model' ? null : 'model')}
+            onclick={() => { menu = menu === 'model' ? null : 'model'; if (menu !== 'model') modelFilter = ''; }}
             onmouseenter={() => (hotModel = true)}
             onmouseleave={() => (hotModel = false)}
+            data-tip={menu ? '' : activeProvider ? `${activeProvider.name}` : 'Switch provider or model'}
           >
             {#if modelDot}<span class="dot {modelDot}"></span>{/if}
-            <span>{info?.name ?? (app.model || 'Choose model')}</span>
+            {#if activeProvider && app.enabledProviders.length > 1}
+              <span class="prov-pill">{activeProvider.name}</span>
+            {/if}
+            <span class="m-label">{info?.name ?? (app.model || 'Choose model')}</span>
             <Icon name="chevron-down" size={13} animate={hotModel} />
           </button>
         {/snippet}
-        <div class="menu-title">Model</div>
-        {#each app.catalog as m (m.id)}
-          {@const here = app.server.modelId === m.id}
-          <button class="menu-item model-row" class:active={app.model === m.id} onclick={() => pickModel(m.id)}>
-            <span class="dot {here && app.server.state === 'ready' ? 'ready' : here && app.server.state === 'starting' ? 'busy' : ''}"></span>
-            <span class="mname">
-              {m.name}
-              <span class="sub">{m.caption}{m.genTps > 0 ? ` · ${Math.round(m.genTps)} tok/s` : ''}</span>
-            </span>
-            {#if app.model === m.id}<span class="trail"><Icon name="check" size={15} /></span>{/if}
-          </button>
-        {:else}
-          <p class="empty-menu">No models connected yet. Set up Ollama, LM Studio, or local files in Settings.</p>
-        {/each}
+        <div class="menu-title">Provider & model</div>
+        {#if showFilter}
+          <div class="m-search">
+            <Icon name="search" size={13} />
+            <input type="text" bind:value={modelFilter} placeholder="Filter models…" aria-label="Filter models" />
+          </div>
+        {/if}
+        <div class="m-scroll">
+          {#each filteredGroups as group (group.provider.id)}
+            <div class="prov-head">
+              <span class="prov-name">{group.provider.name}</span>
+              <span class="prov-mode">{group.provider.mode === 'managed' ? 'Local' : group.provider.kind}</span>
+              {#if group.provider.mode === 'external'}
+                <button
+                  class="prov-ref"
+                  type="button"
+                  disabled={refreshingId === group.provider.id}
+                  aria-label="Refresh {group.provider.name} models"
+                  onclick={(e) => refreshProvider(e, group.provider.id)}
+                >
+                  <Icon name={refreshingId === group.provider.id ? 'loader-circle' : 'refresh-cw'} size={12} />
+                </button>
+              {/if}
+            </div>
+            {#each group.models as m (`${group.provider.id}:${m.id}`)}
+              {@const here = group.provider.mode === 'managed' && app.server.modelId === m.id}
+              {@const selected = app.providerId === group.provider.id && app.model === m.id}
+              <button class="menu-item model-row" class:active={selected} onclick={() => pickModel(group.provider.id, m.id)}>
+                <span class="dot {group.provider.mode === 'external' ? (selected ? 'ready' : '') : here && app.server.state === 'ready' ? 'ready' : here && app.server.state === 'starting' ? 'busy' : ''}"></span>
+                <span class="mname">
+                  {m.name}
+                  {#if m.genTps > 0 || (m.caption && group.provider.mode === 'managed')}
+                    <span class="sub">{m.caption}{m.genTps > 0 ? ` · ${Math.round(m.genTps)} tok/s` : ''}</span>
+                  {/if}
+                </span>
+                {#if selected}<span class="trail"><Icon name="check" size={15} /></span>{/if}
+              </button>
+            {:else}
+              <p class="empty-prov">No models loaded yet.</p>
+            {/each}
+          {:else}
+            <p class="empty-menu">No models match or no providers enabled. Configure providers in Settings.</p>
+          {/each}
+        </div>
         <div class="menu-sep"></div>
-        {#if app.settings?.backendMode !== 'external' && app.catalog.length > 0 && (!serverHere || app.server.state === 'stopped' || app.server.state === 'error')}
+        {#if !isExternal && app.catalog.length > 0 && (!serverHere || app.server.state === 'stopped' || app.server.state === 'error')}
           <button class="menu-item" disabled={starting} onclick={() => startModel(app.model)}>
             <Icon name="play" size={15} /> Start {info?.name ?? 'model'} now
             <span class="trail">{app.settings?.autoStartServer ? 'or just send' : ''}</span>
           </button>
         {/if}
         <button class="menu-item" onclick={() => { menu = null; app.openSettings('models'); }}>
-          <Icon name="sliders-horizontal" size={15} /> Model settings
+          <Icon name="sliders-horizontal" size={15} /> Providers & models
         </button>
-        {#if app.settings?.backendMode !== 'external'}
+        {#if !isExternal}
           <button class="menu-item" onclick={() => { menu = null; app.serverPanelOpen = true; }}>
             <Icon name="terminal" size={15} /> Server and logs
             <span class="trail"><kbd>Ctrl ⇧ L</kbd></span>
@@ -596,5 +668,81 @@
   }
   .model-row .dot:not(.ready):not(.busy) {
     background: transparent;
+  }
+  .prov-pill {
+    padding: 1px 6px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--ink-2);
+    background: var(--glass-flat);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .m-label {
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .m-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 2px 6px 6px;
+    padding: 5px 9px;
+    border-radius: 9px;
+    background: var(--glass-flat);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--ink-3);
+  }
+  .m-search input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .m-search input:focus {
+    outline: none;
+  }
+  .m-scroll {
+    max-height: 310px;
+    overflow-y: auto;
+  }
+  .prov-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px 3px;
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--ink-3);
+  }
+  .prov-name {
+    color: var(--ink-2);
+  }
+  .prov-mode {
+    text-transform: uppercase;
+    font-size: 10px;
+    letter-spacing: 0.03em;
+    opacity: 0.75;
+  }
+  .prov-ref {
+    margin-left: auto;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    color: var(--ink-3);
+  }
+  .prov-ref:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+  }
+  .empty-prov {
+    margin: 0 10px 6px;
+    font-size: 11.5px;
+    color: var(--ink-4);
   }
 </style>

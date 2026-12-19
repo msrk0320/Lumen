@@ -153,7 +153,10 @@ impl ChatEngine {
         if conv.title.trim().is_empty() {
             conv.title = title_from(&conv);
         }
-        if conv.model.is_empty() {
+        if conv.provider_id.is_empty() && conv.model.is_empty() {
+            conv.provider_id = settings.default_provider.clone();
+            conv.model = settings.default_model.clone();
+        } else if conv.model.is_empty() {
             conv.model = settings.default_model.clone();
         }
         let mut msg = AssistantMsg { id: new_id(), model: conv.model.clone(), at: now_ms(), ..Default::default() };
@@ -205,6 +208,9 @@ impl ChatEngine {
         let mut out = match self.store.get_conversation(&conv.id) {
             Ok(mut stored) => {
                 stored.messages = conv.messages.clone();
+                if stored.provider_id.is_empty() {
+                    stored.provider_id = conv.provider_id.clone();
+                }
                 if stored.title.trim().is_empty() {
                     stored.title = conv.title.clone();
                 }
@@ -231,8 +237,26 @@ impl ChatEngine {
         token: &CancellationToken,
     ) -> anyhow::Result<()> {
         let conv_id = conv.id.clone();
-        let catalog = self.server.catalog();
-        let info = catalog.iter().find(|m| m.id == conv.model).cloned();
+        let route = crate::providers::resolve_provider_route(
+            settings,
+            &self.server.local_catalog(),
+            &conv.provider_id,
+            &conv.model,
+        )?;
+        if conv.provider_id.is_empty() {
+            conv.provider_id = route.provider_id.clone();
+        }
+        let is_external = route.is_external;
+        let info = if is_external {
+            settings
+                .providers
+                .iter()
+                .find(|p| p.id == route.provider_id)
+                .and_then(|p| p.models.iter().find(|m| m.id == conv.model))
+                .cloned()
+        } else {
+            self.server.local_catalog().into_iter().find(|m| m.id == conv.model)
+        };
 
         let effort_style = info.as_ref().map(|i| i.effort_style.clone()).unwrap_or_default();
 
@@ -241,20 +265,29 @@ impl ChatEngine {
         let tools = self.mcp.tools_for_model(&conv.mcp_off);
         let system = system_prompt(settings, project, !tools.is_empty());
 
-        let is_external = settings.backend_mode == "external";
         let mut totals = Totals::default();
         let max_steps = settings.max_tool_steps.max(1);
         for round in 0..max_steps {
             if token.is_cancelled() {
                 return Err(anyhow!("cancelled"));
             }
-            let status = self.ensure_model(&conv_id, &msg.id, &conv.model, info.as_ref(), settings, token).await?;
-            let alias = if is_external {
-                if !conv.model.is_empty() {
-                    conv.model.clone()
-                } else {
-                    status.alias.clone().or_else(|| info.as_ref().map(|i| i.alias.clone())).unwrap_or_default()
+            let status = if is_external {
+                if conv.model.trim().is_empty() {
+                    return Err(anyhow!(
+                        "No model selected for {}. Pick a model in the composer or Settings → Models & server.",
+                        route.provider_name
+                    ));
                 }
+                ServerStatus {
+                    vision: true,
+                    alias: Some(conv.model.clone()),
+                    ..Default::default()
+                }
+            } else {
+                self.ensure_local_model(&conv_id, &msg.id, &conv.model, info.as_ref(), settings.auto_start_server, token).await?
+            };
+            let alias = if is_external {
+                conv.model.clone()
             } else {
                 status.alias.clone().or_else(|| info.as_ref().map(|i| i.alias.clone())).unwrap_or_default()
             };
@@ -280,7 +313,7 @@ impl ChatEngine {
 
             self.phase(&conv_id, &msg.id, "reading");
             self.server.touch();
-            let call = self.stream_call(&conv_id, msg, &body, settings, token).await?;
+            let call = self.stream_call(&conv_id, msg, &body, &route, token).await?;
             totals.add(&call);
             msg.stats = Some(totals.stats());
 
@@ -304,24 +337,16 @@ impl ChatEngine {
         Ok(())
     }
 
-    /// Makes sure the conversation's model is serving, starting (or switching to) it when allowed.
-    async fn ensure_model(
+    /// Makes sure the conversation's local model is serving, starting (or switching to) it when allowed.
+    async fn ensure_local_model(
         &self,
         conv_id: &str,
         msg_id: &str,
         model: &str,
         info: Option<&ModelInfo>,
-        settings: &Settings,
+        auto_start_server: bool,
         token: &CancellationToken,
     ) -> anyhow::Result<ServerStatus> {
-        if settings.backend_mode == "external" {
-            let mut status = self.server.status();
-            status.vision = true;
-            if status.alias.is_none() && !model.is_empty() {
-                status.alias = Some(model.to_owned());
-            }
-            return Ok(status);
-        }
         let status = self.server.status();
         let ready_here = status.state == "ready" && (info.is_none() || status.model_id.as_deref() == Some(model));
         if ready_here {
@@ -330,7 +355,7 @@ impl ChatEngine {
         let Some(info) = info else {
             return Err(anyhow!("No model selected. Pick or configure a model in Settings → Models & server."));
         };
-        if !settings.auto_start_server && status.state != "starting" {
+        if !auto_start_server && status.state != "starting" {
             return Err(anyhow!("The model server is not running. Start {} from the model menu.", info.name));
         }
         self.phase(conv_id, msg_id, "server");
@@ -465,13 +490,13 @@ impl ChatEngine {
         conv_id: &str,
         msg: &mut AssistantMsg,
         body: &Value,
-        settings: &Settings,
+        route: &crate::providers::ProviderRoute,
         token: &CancellationToken,
     ) -> anyhow::Result<CallResult> {
-        let url = endpoint_url(&settings.api_base_url, "/chat/completions");
+        let url = endpoint_url(&route.base_url, "/chat/completions");
         let mut req = self.http.post(&url).json(body);
-        if !settings.api_key.trim().is_empty() {
-            req = req.bearer_auth(settings.api_key.trim());
+        if !route.api_key.trim().is_empty() {
+            req = req.bearer_auth(route.api_key.trim());
         }
         let send = req.send();
         let resp = tokio::select! {

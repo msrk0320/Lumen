@@ -4,12 +4,36 @@ export type Theme = 'light' | 'dark' | 'system';
 export type Effort = 'auto' | 'off' | 'low' | 'high' | 'max';
 export type Policy = 'auto' | 'ask' | 'off';
 
+export type ProviderKind =
+  | 'llamacpp'
+  | 'ollama'
+  | 'lmstudio'
+  | 'gemini'
+  | 'groq'
+  | 'openrouter'
+  | 'openai'
+  | 'anthropic'
+  | 'custom';
+
+export interface ProviderProfile {
+  id: string;
+  name: string;
+  kind: ProviderKind | string;
+  mode: 'managed' | 'external';
+  baseUrl: string;
+  apiKey: string;
+  enabled: boolean;
+  models: ModelInfo[];
+}
+
 export interface Settings {
   userName: string;
   instructions: string;
   theme: Theme;
   animatedBackground: boolean;
+  defaultProvider: string;
   defaultModel: string;
+  providers: ProviderProfile[];
   defaultEffort: Effort;
   autoStartServer: boolean;
   idleStopMinutes: number;
@@ -37,6 +61,7 @@ export interface ConvMeta {
   updatedAt: number;
   pinned: boolean;
   projectId: string | null;
+  providerId: string;
   model: string;
   messageCount: number;
 }
@@ -115,6 +140,7 @@ export interface Conversation {
   updatedAt: number;
   pinned: boolean;
   projectId: string | null;
+  providerId: string;
   model: string;
   effort: Effort;
   mcpOff: string[];
@@ -143,6 +169,7 @@ export interface ModelInfo {
   name: string;
   alias: string;
   caption: string;
+  providerId?: string;
   kind?: 'bat' | 'gguf' | 'remote' | '';
   bat: string;
   batArgs: string[];

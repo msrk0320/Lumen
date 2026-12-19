@@ -1,10 +1,22 @@
 <script lang="ts">
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
+  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { untrack } from 'svelte';
   import { fade, slide } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { api, errText } from '$lib/api';
+  import {
+    PROVIDER_PRESETS,
+    createProfileFromPreset,
+    inferPresetIdFromUrl,
+    presetById,
+    providerModelsFor,
+    removeProviderById,
+    updateProviderById,
+    upsertProvider,
+  } from '$lib/providers';
   import { app } from '$lib/state.svelte';
-  import type { DetectedEnvironment, Effort, ModelInfo, Settings } from '$lib/types';
+  import type { DetectedEnvironment, Effort, ModelInfo, ProviderProfile, Settings } from '$lib/types';
   import Icon from '../Icon.svelte';
   import Segmented from '../Segmented.svelte';
   import Toggle from '../Toggle.svelte';
@@ -19,22 +31,6 @@
 
   let { settings }: { settings: Settings } = $props();
 
-  const MODES: { value: 'managed' | 'external'; label: string }[] = [
-    { value: 'managed', label: 'Local Files (GGUF)' },
-    { value: 'external', label: 'App or Cloud API' },
-  ];
-  const LOCAL_PRESETS = [
-    { label: 'Ollama', url: 'http://127.0.0.1:11434' },
-    { label: 'LM Studio', url: 'http://127.0.0.1:1234' },
-    { label: 'llama.cpp', url: 'http://127.0.0.1:8080' },
-  ];
-  const CLOUD_PRESETS = [
-    { label: 'Gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai' },
-    { label: 'Groq', url: 'https://api.groq.com/openai' },
-    { label: 'OpenRouter', url: 'https://openrouter.ai/api' },
-    { label: 'OpenAI', url: 'https://api.openai.com' },
-    { label: 'DeepSeek', url: 'https://api.deepseek.com' },
-  ];
   const CTX_OPTIONS = [
     { value: '8192', label: '8K' },
     { value: '32768', label: '32K' },
@@ -46,7 +42,6 @@
     { value: '20', label: 'Balanced' },
     { value: '0', label: 'CPU Only' },
   ];
-
   const EFFORTS: { value: Effort; label: string }[] = [
     { value: 'auto', label: 'Auto' },
     { value: 'off', label: 'Off' },
@@ -71,26 +66,53 @@
     })),
   );
 
-  const isExternal = $derived(settings.backendMode === 'external');
-  const maxGen = $derived(Math.max(1, ...app.catalog.map((m) => m.genTps)));
-  const maxPrompt = $derived(Math.max(1, ...app.catalog.map((m) => m.promptTps)));
+  const providers = $derived(settings.providers ?? []);
+  let selectedId = $state(untrack(() => settings.defaultProvider || settings.providers?.[0]?.id || 'local'));
+  const selectedProvider = $derived(
+    providers.find((p) => p.id === selectedId) ?? providers.find((p) => p.id === settings.defaultProvider) ?? providers[0],
+  );
+  const selectedModels = $derived(selectedProvider ? providerModelsFor(selectedProvider, app.catalog) : []);
+  const selectedPreset = $derived(selectedProvider ? presetById(selectedProvider.kind === 'llamacpp' && selectedProvider.mode === 'external' ? 'llamacpp-http' : selectedProvider.kind) : undefined);
+  const isExternal = $derived(selectedProvider?.mode === 'external');
+
+  let draftName = $state('');
+  let draftUrl = $state('');
+  let draftKey = $state('');
+  let showKey = $state(false);
+  let manualModelId = $state('');
+
+  // Keep input drafts aligned whenever the user selects a different provider profile.
+  $effect(() => {
+    const p = selectedProvider;
+    if (!p) return;
+    draftName = p.name;
+    draftUrl = p.baseUrl;
+    draftKey = p.apiKey;
+    showKey = false;
+  });
+
+  const maxGen = $derived(Math.max(1, ...selectedModels.map((m) => m.genTps)));
+  const maxPrompt = $derived(Math.max(1, ...selectedModels.map((m) => m.promptTps)));
   const speed = (n: number) => (n > 0 ? String(Math.round(n)) : '–');
-  const hasThinkingOnly = $derived(app.catalog.some((m) => m.effortStyle === 'thinking'));
+  const hasThinkingOnly = $derived(app.allModels.some((m) => m.effortStyle === 'thinking'));
 
   const overriding = $derived(settings.temperature !== null);
   let temp = $derived(settings.temperature ?? 0.7);
 
-  let baseUrl = $derived(settings.apiBaseUrl);
-  let apiKey = $derived(settings.apiKey);
   let llamaPath = $derived(settings.llamaServerPath);
   let extraArgs = $derived(settings.llamaExtraArgs);
   let modelsDir = $derived(settings.modelsDir);
   let scanning = $state(false);
-  let refreshing = $state(false);
+  let refreshingId = $state<string | null>(null);
   let detecting = $state(false);
   let detected = $state<DetectedEnvironment | null>(null);
   let showAdvanced = $state(false);
+  let showAddMenu = $state(false);
   let setupTab = $state<'local' | 'cloud' | null>(null);
+
+  const availablePresets = $derived(
+    PROVIDER_PRESETS.filter((preset) => preset.id !== 'local' && (preset.id === 'custom' || !providers.some((p) => p.id === preset.id))),
+  );
 
   const ctxChoice = $derived.by(() => {
     const m = extraArgs.match(/(?:^|\s)(?:-c|--ctx-size)\s+(\d+)/);
@@ -120,6 +142,42 @@
     await app.saveSettings({ llamaExtraArgs: next });
   }
 
+  async function saveProviderPatch(id: string, patch: Partial<ProviderProfile>, extraSettings: Partial<Settings> = {}) {
+    const nextProviders = updateProviderById(providers, id, patch);
+    await app.saveSettings({ ...extraSettings, providers: nextProviders });
+  }
+
+  async function addProviderPreset(presetId: string) {
+    const profile = createProfileFromPreset(presetId, providers);
+    const nextProviders = upsertProvider(providers, profile);
+    showAddMenu = false;
+    selectedId = profile.id;
+    await app.saveSettings({ providers: nextProviders });
+  }
+
+  async function toggleProviderEnabled(e: MouseEvent, p: ProviderProfile) {
+    e.stopPropagation();
+    const enabled = !p.enabled;
+    await saveProviderPatch(p.id, { enabled });
+  }
+
+  async function deleteProvider(e: MouseEvent, id: string) {
+    e.stopPropagation();
+    if (id === 'local') return;
+    const nextProviders = removeProviderById(providers, id);
+    const nextDefault = settings.defaultProvider === id ? 'local' : settings.defaultProvider;
+    if (selectedId === id) selectedId = nextDefault;
+    await app.saveSettings({ providers: nextProviders, defaultProvider: nextDefault });
+  }
+
+  async function setDefaultProvider(id: string) {
+    const p = providers.find((x) => x.id === id);
+    if (!p) return;
+    const models = providerModelsFor(p, app.catalog);
+    const nextModel = models.some((m) => m.id === settings.defaultModel) ? settings.defaultModel : (models[0]?.id ?? '');
+    await saveProviderPatch(id, { enabled: true }, { defaultProvider: id, defaultModel: nextModel });
+  }
+
   async function autoDetect() {
     detecting = true;
     try {
@@ -143,44 +201,83 @@
     }
   }
 
-  async function connectDetected(url: string) {
-    baseUrl = url;
-    await app.saveSettings({ backendMode: 'external', apiBaseUrl: url });
-    await refreshRemote();
+  async function connectDetected(name: string, url: string) {
+    const presetId = inferPresetIdFromUrl(url);
+    const existing = providers.find((p) => p.id === presetId || p.baseUrl === url);
+    const profile = existing
+      ? { ...existing, baseUrl: url, enabled: true }
+      : createProfileFromPreset(presetId, providers, { name, baseUrl: url, enabled: true });
+    const nextProviders = upsertProvider(providers, profile);
+    selectedId = profile.id;
+    await app.saveSettings({ providers: nextProviders });
+    await refreshProvider(profile.id);
   }
 
   async function scanDetectedFolder(folder: string) {
     modelsDir = folder;
-    await app.saveSettings({ backendMode: 'managed', modelsDir: folder });
+    selectedId = 'local';
+    await saveProviderPatch('local', { enabled: true }, { modelsDir: folder });
     await scanFolder(folder);
   }
 
-  async function switchMode(backendMode: 'managed' | 'external') {
-    await app.saveSettings({ backendMode });
-    await app.refreshCatalog();
+  async function commitExternalFields() {
+    if (!selectedProvider || selectedProvider.mode !== 'external') return;
+    const name = draftName.trim() || selectedProvider.name;
+    const baseUrl = draftUrl.trim();
+    if (name === selectedProvider.name && baseUrl === selectedProvider.baseUrl && draftKey === selectedProvider.apiKey) {
+      return;
+    }
+    await saveProviderPatch(selectedProvider.id, { name, baseUrl, apiKey: draftKey });
   }
 
-  async function applyPreset(url: string) {
-    baseUrl = url;
-    await app.saveSettings({ apiBaseUrl: url });
-    await refreshRemote();
-  }
-
-  async function refreshRemote() {
-    refreshing = true;
+  async function refreshProvider(id = selectedProvider?.id) {
+    if (!id || refreshingId) return;
+    refreshingId = id;
     try {
-      await app.saveSettings({ apiBaseUrl: baseUrl.trim(), apiKey });
-      const models = await api.refreshRemoteModels();
-      app.catalog = models;
-      if (models.length && !models.some((m) => m.id === settings.defaultModel)) {
-        await app.saveSettings({ defaultModel: models[0].id });
-      }
-      app.toast(`Found ${models.length} model${models.length === 1 ? '' : 's'}`, 'ok', 2800);
+      await commitExternalFields();
+      const updated = await app.refreshProvider(id);
+      const models = updated?.providers.find((p) => p.id === id)?.models ?? [];
+      app.toast(`Loaded ${models.length} model${models.length === 1 ? '' : 's'}`, 'ok', 2800);
     } catch (err) {
       app.toast(`Connection failed: ${errText(err)}`, 'error', 6000);
     } finally {
-      refreshing = false;
+      refreshingId = null;
     }
+  }
+
+  async function addManualModel() {
+    if (!selectedProvider || selectedProvider.mode !== 'external') return;
+    const id = manualModelId.trim();
+    if (!id) return;
+    manualModelId = '';
+    const entry: ModelInfo = {
+      id,
+      name: id,
+      alias: id,
+      caption: selectedProvider.name,
+      providerId: selectedProvider.id,
+      kind: 'remote',
+      bat: '',
+      batArgs: [],
+      genTps: 0,
+      promptTps: 0,
+      vram: '',
+      effortStyle: 'none',
+    };
+    const nextModels = [...selectedProvider.models.filter((m) => m.id !== id), entry];
+    const extra: Partial<Settings> = settings.defaultModel ? {} : { defaultProvider: selectedProvider.id, defaultModel: id };
+    await saveProviderPatch(selectedProvider.id, { models: nextModels, enabled: true }, extra);
+  }
+
+  async function removeExternalModel(e: MouseEvent, modelId: string) {
+    e.stopPropagation();
+    if (!selectedProvider || selectedProvider.mode !== 'external') return;
+    const nextModels = selectedProvider.models.filter((m) => m.id !== modelId);
+    const extra: Partial<Settings> =
+      settings.defaultProvider === selectedProvider.id && settings.defaultModel === modelId
+        ? { defaultModel: nextModels[0]?.id ?? '' }
+        : {};
+    await saveProviderPatch(selectedProvider.id, { models: nextModels }, extra);
   }
 
   async function pickLlamaExe() {
@@ -209,8 +306,8 @@
     try {
       const models = await api.scanGgufFolder(dir.trim());
       app.catalog = models;
-      if (models.length && !models.some((m) => m.id === settings.defaultModel)) {
-        await app.saveSettings({ defaultModel: models[0].id });
+      if (models.length && !settings.defaultModel) {
+        await app.saveSettings({ defaultProvider: 'local', defaultModel: models[0].id });
       }
       const ggufCount = models.filter((m) => m.kind === 'gguf').length;
       app.toast(`Scanned ${ggufCount} GGUF model${ggufCount === 1 ? '' : 's'}`, 'ok', 3000);
@@ -235,6 +332,7 @@
       name,
       alias: id,
       caption: 'Custom .bat launcher',
+      providerId: 'local',
       kind: 'bat',
       bat: picked,
       batArgs: [],
@@ -247,40 +345,61 @@
     };
     const next = [...app.catalog.filter((m) => m.id !== id), entry];
     app.catalog = await api.saveModels(next);
-    if (!settings.defaultModel) await app.saveSettings({ defaultModel: id });
+    if (!settings.defaultModel) await app.saveSettings({ defaultProvider: 'local', defaultModel: id });
     app.toast(`Added ${name}`, 'ok', 2500);
   }
 
-  async function removeModel(e: MouseEvent, id: string) {
+  async function removeLocalModel(e: MouseEvent, id: string) {
     e.stopPropagation();
     const next = app.catalog.filter((m) => m.id !== id);
     app.catalog = await api.saveModels(next);
-    if (settings.defaultModel === id) {
+    if (settings.defaultProvider === 'local' && settings.defaultModel === id) {
       await app.saveSettings({ defaultModel: next[0]?.id ?? '' });
     }
   }
+
+  async function pickDefaultModel(providerId: string, modelId: string) {
+    await saveProviderPatch(providerId, { enabled: true }, { defaultProvider: providerId, defaultModel: modelId });
+  }
 </script>
 
-<PageHeader title="Models & server" description="Pick an AI app (Ollama, LM Studio), a cloud API, or local model files on your PC." />
+<PageHeader title="Models & server" description="Save multiple local apps and cloud APIs side by side, and switch providers per chat." />
 
 <div class="stack">
-  <Card title="Connection">
-    <Row title="How Lumen runs AI" hint="Use an app like Ollama / LM Studio, a cloud API key, or let Lumen start local .gguf files for you.">
+  <Card title="Providers" hint="Each provider keeps its own URL, API key, and model list.">
+    <Row title="Saved AI providers" hint="Select a provider to configure it, toggle it in the composer, or add a new one.">
       <div class="conn-actions">
         <button class="btn btn-glass sm" type="button" disabled={detecting} onclick={autoDetect}>
           <Icon name="search" size={13} />
           {detecting ? 'Checking…' : 'Find AI on this PC'}
         </button>
-        <Segmented size="sm" options={MODES} value={settings.backendMode ?? 'managed'} onchange={switchMode} />
+        <button class="btn btn-ink sm" type="button" onclick={() => (showAddMenu = !showAddMenu)}>
+          <Icon name={showAddMenu ? 'x' : 'plus'} size={13} />
+          {showAddMenu ? 'Close' : 'Add provider'}
+        </button>
       </div>
     </Row>
+
+    {#if showAddMenu}
+      <div class="add-strip" transition:slide={{ duration: ms(180), easing: cubicOut }}>
+        <span class="det-lbl">Add a provider profile:</span>
+        <div class="presets">
+          {#each availablePresets as preset (preset.id)}
+            <button class="chip" type="button" onclick={() => addProviderPreset(preset.id)}>
+              <Icon name="plus" size={11} />
+              {preset.name}
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
 
     {#if detected && (detected.endpoints.length || detected.ggufFolders.length)}
       <div class="detected" transition:slide={{ duration: ms(200), easing: cubicOut }}>
         <span class="det-lbl">Found on your PC:</span>
         <div class="presets">
           {#each detected.endpoints as ep (ep.id)}
-            <button class="chip found" type="button" onclick={() => connectDetected(ep.url)}>
+            <button class="chip found" type="button" onclick={() => connectDetected(ep.name, ep.url)}>
               <span class="dot ready"></span>
               {ep.name} ({ep.models.length})
             </button>
@@ -295,124 +414,229 @@
       </div>
     {/if}
 
-    {#if isExternal}
-      <Row stack title="AI provider URL" hint="Click a preset below or paste any OpenAI-compatible address.">
-        <div class="presets">
-          {#each LOCAL_PRESETS as p (p.url)}
-            <button class="chip" class:active={baseUrl.trim() === p.url} type="button" onclick={() => applyPreset(p.url)}>{p.label}</button>
-          {/each}
-          <span class="p-sep" aria-hidden="true">|</span>
-          {#each CLOUD_PRESETS as p (p.url)}
-            <button class="chip" class:active={baseUrl.trim() === p.url} type="button" onclick={() => applyPreset(p.url)}>{p.label}</button>
-          {/each}
+    <div class="prov-grid">
+      {#each providers as p (p.id)}
+        {@const active = selectedProvider?.id === p.id}
+        {@const isDef = settings.defaultProvider === p.id}
+        {@const count = providerModelsFor(p, app.catalog).length}
+        <div
+          class="prov-card"
+          class:active
+          class:disabled={!p.enabled}
+          role="button"
+          tabindex="0"
+          aria-pressed={active}
+          onclick={() => (selectedId = p.id)}
+          onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (selectedId = p.id)}
+        >
+          <div class="prov-top">
+            <span class="dot {p.enabled ? (p.mode === 'managed' ? (app.server.state === 'ready' ? 'ready' : '') : count > 0 ? 'ready' : '') : ''}"></span>
+            <span class="prov-title">{p.name}</span>
+            {#if isDef}
+              <span class="def-badge">Default</span>
+            {/if}
+            {#if p.id !== 'local'}
+              <button class="del" type="button" aria-label="Remove {p.name}" onclick={(e) => deleteProvider(e, p.id)}>
+                <Icon name="x" size={12} />
+              </button>
+            {/if}
+          </div>
+          <div class="prov-sub">
+            <span>{p.mode === 'managed' ? 'Local GGUF / .bat' : p.baseUrl ? p.baseUrl.replace(/^https?:\/\//, '').split('/')[0] : 'URL not set'}</span>
+            <span class="tnum">{count} model{count === 1 ? '' : 's'}</span>
+          </div>
+          <div class="prov-foot">
+            {#if p.mode === 'external' && p.apiKey.trim()}
+              <span class="key-pill"><Icon name="check" size={10} /> Key saved</span>
+            {:else if p.mode === 'external'}
+              <span class="key-pill muted">{presetById(p.kind)?.needsKey ? 'Needs key' : 'No key'}</span>
+            {:else}
+              <span class="key-pill">{app.server.state === 'ready' ? 'Server ready' : 'On-demand'}</span>
+            {/if}
+            <button
+              class="vis-btn"
+              type="button"
+              title={p.enabled ? 'Hide from composer' : 'Show in composer'}
+              onclick={(e) => toggleProviderEnabled(e, p)}
+            >
+              {p.enabled ? 'Enabled' : 'Hidden'}
+            </button>
+          </div>
         </div>
-        <div class="field-row">
-          <input
-            class="field"
-            type="text"
-            bind:value={baseUrl}
-            placeholder="http://127.0.0.1:11434"
-            onblur={() => app.saveSettings({ apiBaseUrl: baseUrl.trim() })}
-          />
-          <button class="btn btn-ink sm" type="button" disabled={refreshing} onclick={refreshRemote}>
-            <Icon name="refresh-cw" size={14} />
-            {refreshing ? 'Checking…' : 'Load models'}
-          </button>
+      {/each}
+    </div>
+
+    {#if selectedProvider}
+      <div class="prov-detail">
+        <div class="detail-head">
+          <div>
+            <strong>{selectedProvider.name}</strong>
+            <span class="detail-kind">{selectedProvider.mode === 'managed' ? 'Local llama-server' : selectedProvider.kind}</span>
+          </div>
+          {#if settings.defaultProvider !== selectedProvider.id}
+            <button class="btn btn-glass sm" type="button" onclick={() => setDefaultProvider(selectedProvider.id)}>
+              Set as default provider
+            </button>
+          {/if}
         </div>
-      </Row>
-      <Row stack title="API key (only for cloud services)" hint="Leave blank for Ollama, LM Studio, or other local apps.">
-        <input
-          class="field"
-          type="password"
-          bind:value={apiKey}
-          placeholder="sk-..."
-          onblur={() => app.saveSettings({ apiKey })}
-        />
-      </Row>
-    {:else}
-      <Row stack title="Models folder (.gguf)" hint="Choose the folder where you downloaded your AI model files.">
-        <div class="field-row">
-          <input
-            class="field"
-            type="text"
-            bind:value={modelsDir}
-            placeholder="Select a folder containing .gguf files"
-            onblur={() => app.saveSettings({ modelsDir: modelsDir.trim() })}
-          />
-          <button class="btn btn-glass sm" type="button" onclick={pickAndScanFolder}>Browse</button>
-          <button class="btn btn-ink sm" type="button" disabled={scanning || !modelsDir.trim()} onclick={() => scanFolder()}>
-            {scanning ? 'Scanning…' : 'Scan'}
-          </button>
-          <button class="btn btn-glass sm" type="button" onclick={() => (setupTab = 'local')}>
-            <Icon name="download" size={13} /> Get model
-          </button>
-        </div>
-      </Row>
-      <Row title="Conversation memory" hint="How much of a long chat the AI can remember at once. Larger uses more GPU memory.">
-        <Segmented size="sm" options={CTX_OPTIONS} value={ctxChoice} onchange={setCtxChoice} />
-      </Row>
-      <Row title="Hardware speed" hint="Use GPU for fastest replies. Switch to Balanced or CPU Only if a big model doesn't fit.">
-        <Segmented size="sm" options={HW_OPTIONS} value={hwChoice} onchange={setHwChoice} />
-      </Row>
-      <div class="adv-toggle">
-        <button class="btn btn-ghost sm" type="button" onclick={() => (showAdvanced = !showAdvanced)}>
-          <Icon name={showAdvanced ? 'chevron-down' : 'chevron-right'} size={14} />
-          Advanced options (llama-server path, custom flags, .bat scripts)
-        </button>
+
+        {#if isExternal}
+          <Row stack title="Profile name" hint="Shown in the chat model switcher.">
+            <input
+              class="field"
+              type="text"
+              bind:value={draftName}
+              placeholder="Provider name"
+              onblur={commitExternalFields}
+            />
+          </Row>
+          <Row stack title="Provider API URL" hint="Any OpenAI-compatible base URL (for example http://127.0.0.1:11434 or https://api.openai.com).">
+            <div class="field-row">
+              <input
+                class="field"
+                type="text"
+                bind:value={draftUrl}
+                placeholder={selectedPreset?.defaultUrl || 'https://api.example.com'}
+                onblur={commitExternalFields}
+              />
+              <button
+                class="btn btn-ink sm"
+                type="button"
+                disabled={refreshingId === selectedProvider.id || !draftUrl.trim()}
+                onclick={() => refreshProvider(selectedProvider.id)}
+              >
+                <Icon name="refresh-cw" size={14} />
+                {refreshingId === selectedProvider.id ? 'Checking…' : 'Load models'}
+              </button>
+            </div>
+          </Row>
+          <Row stack title="API key" hint="Stored only on this provider profile. Leave blank for Ollama, LM Studio, or local servers.">
+            {#snippet below()}
+              {#if selectedPreset?.keyUrl}
+                <div class="key-link-row">
+                  <button class="link-btn" type="button" onclick={() => openUrl(selectedPreset.keyUrl!)}>
+                    Get {selectedProvider.name} API key <Icon name="external-link" size={12} />
+                  </button>
+                </div>
+              {/if}
+            {/snippet}
+            <div class="field-row">
+              <input
+                class="field"
+                type={showKey ? 'text' : 'password'}
+                bind:value={draftKey}
+                placeholder={selectedPreset?.placeholder || 'sk-...'}
+                onblur={commitExternalFields}
+              />
+              <button class="btn btn-glass sm" type="button" onclick={() => (showKey = !showKey)}>
+                <Icon name="eye" size={13} />
+                {showKey ? 'Hide' : 'Show'}
+              </button>
+            </div>
+          </Row>
+          <Row stack title="Add a model ID manually" hint="Optional: add a model name directly if your endpoint doesn't expose /v1/models.">
+            <div class="field-row">
+              <input
+                class="field"
+                type="text"
+                bind:value={manualModelId}
+                placeholder="e.g. claude-sonnet-4-20250514 or deepseek-chat"
+                onkeydown={(e) => e.key === 'Enter' && addManualModel()}
+              />
+              <button class="btn btn-glass sm" type="button" disabled={!manualModelId.trim()} onclick={addManualModel}>
+                + Add model
+              </button>
+            </div>
+          </Row>
+        {:else}
+          <Row stack title="Models folder (.gguf)" hint="Choose the folder where you downloaded your AI model files.">
+            <div class="field-row">
+              <input
+                class="field"
+                type="text"
+                bind:value={modelsDir}
+                placeholder="Select a folder containing .gguf files"
+                onblur={() => app.saveSettings({ modelsDir: modelsDir.trim() })}
+              />
+              <button class="btn btn-glass sm" type="button" onclick={pickAndScanFolder}>Browse</button>
+              <button class="btn btn-ink sm" type="button" disabled={scanning || !modelsDir.trim()} onclick={() => scanFolder()}>
+                {scanning ? 'Scanning…' : 'Scan'}
+              </button>
+              <button class="btn btn-glass sm" type="button" onclick={() => (setupTab = 'local')}>
+                <Icon name="download" size={13} /> Get model
+              </button>
+            </div>
+          </Row>
+          <Row title="Conversation memory" hint="How much of a long chat the AI can remember at once. Larger uses more GPU memory.">
+            <Segmented size="sm" options={CTX_OPTIONS} value={ctxChoice} onchange={setCtxChoice} />
+          </Row>
+          <Row title="Hardware speed" hint="Use GPU for fastest replies. Switch to Balanced or CPU Only if a big model doesn't fit.">
+            <Segmented size="sm" options={HW_OPTIONS} value={hwChoice} onchange={setHwChoice} />
+          </Row>
+          <div class="adv-toggle">
+            <button class="btn btn-ghost sm" type="button" onclick={() => (showAdvanced = !showAdvanced)}>
+              <Icon name={showAdvanced ? 'chevron-down' : 'chevron-right'} size={14} />
+              Advanced options (llama-server path, custom flags, .bat scripts)
+            </button>
+          </div>
+          {#if showAdvanced}
+            <div class="adv-box" transition:slide={{ duration: ms(220), easing: cubicOut }}>
+              <Row stack title="llama-server.exe" hint="Leave blank to auto-detect on PATH or next to Lumen.">
+                <div class="field-row">
+                  <input
+                    class="field"
+                    type="text"
+                    bind:value={llamaPath}
+                    placeholder="Auto-detect llama-server.exe"
+                    onblur={() => app.saveSettings({ llamaServerPath: llamaPath.trim() })}
+                  />
+                  <button class="btn btn-glass sm" type="button" onclick={pickLlamaExe}>Browse</button>
+                </div>
+              </Row>
+              <Row stack title="Extra llama-server flags" hint="Raw command-line flags for .gguf models (not used for .bat scripts).">
+                <div class="field-row">
+                  <input
+                    class="field"
+                    type="text"
+                    bind:value={extraArgs}
+                    placeholder="-ngl 99 -c 32768 --jinja"
+                    onblur={() => app.saveSettings({ llamaExtraArgs: extraArgs.trim() })}
+                  />
+                  <button class="btn btn-glass sm" type="button" onclick={addBatLauncher}>+ Add .bat</button>
+                </div>
+              </Row>
+            </div>
+          {/if}
+        {/if}
       </div>
-      {#if showAdvanced}
-        <div class="adv-box" transition:slide={{ duration: ms(220), easing: cubicOut }}>
-          <Row stack title="llama-server.exe" hint="Leave blank to auto-detect on PATH or next to Lumen.">
-            <div class="field-row">
-              <input
-                class="field"
-                type="text"
-                bind:value={llamaPath}
-                placeholder="Auto-detect llama-server.exe"
-                onblur={() => app.saveSettings({ llamaServerPath: llamaPath.trim() })}
-              />
-              <button class="btn btn-glass sm" type="button" onclick={pickLlamaExe}>Browse</button>
-            </div>
-          </Row>
-          <Row stack title="Extra llama-server flags" hint="Raw command-line flags for .gguf models (not used for .bat scripts).">
-            <div class="field-row">
-              <input
-                class="field"
-                type="text"
-                bind:value={extraArgs}
-                placeholder="-ngl 99 -c 32768 --jinja"
-                onblur={() => app.saveSettings({ llamaExtraArgs: extraArgs.trim() })}
-              />
-              <button class="btn btn-glass sm" type="button" onclick={addBatLauncher}>+ Add .bat</button>
-            </div>
-          </Row>
-        </div>
-      {/if}
     {/if}
   </Card>
 
-  <Card title="Default model" hint="New chats start with this one. You can still switch per chat.">
-    {#if app.catalog.length === 0}
+  <Card
+    title={selectedProvider ? `Models in ${selectedProvider.name}` : 'Default model'}
+    hint="Click any model to make it your default for new chats. You can still switch provider & model per chat in the composer."
+  >
+    {#if selectedModels.length === 0}
       <p class="empty">
         {#if isExternal}
-          No models loaded yet. Start Ollama, LM Studio, or your API server and click <strong>Refresh models</strong> above.
+          No models loaded for {selectedProvider?.name} yet. Enter your URL/key above and click <strong>Load models</strong> (or add a model ID manually).
         {:else}
           No local models configured yet. Pick a <strong>GGUF models folder</strong> above or click <strong>+ Add .bat</strong> to add a launcher script.
         {/if}
       </p>
     {:else}
       <div class="models">
-        {#each app.catalog as m (m.id)}
-          {@const on = settings.defaultModel === m.id}
-          {@const live = app.server.modelId === m.id ? app.server.state : null}
+        {#each selectedModels as m (m.id)}
+          {@const on = settings.defaultProvider === selectedProvider?.id && settings.defaultModel === m.id}
+          {@const live = !isExternal && app.server.modelId === m.id ? app.server.state : null}
           <div
             class="model"
             class:on
             role="button"
             tabindex="0"
             aria-pressed={on}
-            onclick={() => app.saveSettings({ defaultModel: m.id })}
-            onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && app.saveSettings({ defaultModel: m.id })}
+            onclick={() => selectedProvider && pickDefaultModel(selectedProvider.id, m.id)}
+            onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && selectedProvider && pickDefaultModel(selectedProvider.id, m.id)}
           >
             <span class="head">
               <span class="name">{m.name}</span>
@@ -421,16 +645,19 @@
               {:else if live === 'starting'}
                 <span class="run"><i class="dot busy"></i>Starting</span>
               {/if}
-              {#if !isExternal}
-                <button class="del" type="button" aria-label="Remove {m.name}" onclick={(e) => removeModel(e, m.id)}>
-                  <Icon name="x" size={13} />
-                </button>
-              {/if}
+              <button
+                class="del"
+                type="button"
+                aria-label="Remove {m.name}"
+                onclick={(e) => (isExternal ? removeExternalModel(e, m.id) : removeLocalModel(e, m.id))}
+              >
+                <Icon name="x" size={13} />
+              </button>
               <span class="tick" aria-hidden="true">
                 <Icon name="check" size={13} stroke={3} />
               </span>
             </span>
-            <span class="cap">{m.caption}</span>
+            <span class="cap">{m.id !== m.name ? `${m.id} · ` : ''}{m.caption}</span>
             {#if m.genTps > 0 || m.promptTps > 0}
               <span class="meters">
                 <span class="meter">
@@ -553,6 +780,7 @@
     align-items: center;
     gap: 8px;
   }
+  .add-strip,
   .detected {
     display: flex;
     flex-direction: column;
@@ -565,10 +793,139 @@
     font-weight: 600;
     color: var(--ink-2);
   }
-  .p-sep {
-    color: var(--ink-4);
+  .prov-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+    padding: 10px 0 12px;
+  }
+  .prov-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 11px 13px;
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    background: var(--glass-flat);
+    box-shadow: inset 0 0 0 1px var(--line);
+    transition: background 0.2s, box-shadow 0.2s, opacity 0.2s;
+  }
+  .prov-card:hover {
+    background: var(--glass-strong);
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+  }
+  .prov-card.active {
+    background: linear-gradient(var(--ember-soft), var(--ember-soft)), var(--glass-flat);
+    box-shadow: inset 0 0 0 1.5px var(--ember), 0 0 0 3px var(--ember-soft);
+  }
+  .prov-card.disabled {
+    opacity: 0.62;
+  }
+  .prov-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 22px;
+  }
+  .prov-title {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .def-badge {
+    margin-left: auto;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 650;
+    color: var(--ember-text);
+    background: var(--ember-soft);
+  }
+  .prov-top .del {
+    margin-left: auto;
+  }
+  .def-badge + .del {
+    margin-left: 2px;
+  }
+  .prov-sub {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .prov-sub span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .prov-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .key-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--green);
+  }
+  .key-pill.muted {
+    color: var(--ink-3);
+  }
+  .vis-btn {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--hover);
+  }
+  .vis-btn:hover {
+    color: var(--ink);
+  }
+  .prov-detail {
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+  .detail-head strong {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .detail-kind {
+    margin-left: 8px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: var(--hover);
+  }
+  .key-link-row {
+    margin-top: 6px;
+  }
+  .link-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 12px;
-    padding: 0 2px;
+    font-weight: 650;
+    color: var(--ember-text);
   }
   .adv-toggle {
     padding: 8px 0 4px;
@@ -597,11 +954,6 @@
   .chip:hover {
     background: var(--glass-strong);
     color: var(--ink);
-  }
-  .chip.active {
-    color: var(--ember-text);
-    background: var(--ember-soft);
-    box-shadow: inset 0 0 0 1px var(--ember-line);
   }
   .field-row {
     display: flex;
@@ -633,6 +985,7 @@
     opacity: 0;
     transition: opacity 0.16s, background 0.16s, color 0.16s;
   }
+  .prov-card:hover .del,
   .model:hover .del,
   .del:focus-visible {
     opacity: 1;
@@ -690,6 +1043,9 @@
     font-weight: 650;
     letter-spacing: -0.005em;
     color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .run {
     display: inline-flex;
@@ -720,6 +1076,9 @@
   .cap {
     font-size: 12.5px;
     color: var(--ink-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .meters {
     display: grid;

@@ -6,6 +6,7 @@
   import { fade, scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { api, errText, events } from '$lib/api';
+  import { createProfileFromPreset, upsertProvider } from '$lib/providers';
   import { app } from '$lib/state.svelte';
   import type { HardwareInfo, SetupProgress, StarterModel } from '$lib/types';
   import Icon from './Icon.svelte';
@@ -54,6 +55,15 @@
       keyUrl: 'https://platform.openai.com/api-keys',
       placeholder: 'sk-...',
       note: 'Official GPT models using your OpenAI API balance.',
+    },
+    {
+      id: 'anthropic',
+      name: 'Anthropic',
+      badge: 'Claude API',
+      url: 'https://api.anthropic.com',
+      keyUrl: 'https://console.anthropic.com/settings/keys',
+      placeholder: 'sk-ant-...',
+      note: 'Claude Sonnet, Haiku & Opus using your Anthropic API key.',
     },
   ];
 
@@ -134,7 +144,7 @@
   }
 
   async function connectCloud() {
-    if (connectingCloud) return;
+    if (connectingCloud || !app.settings) return;
     const key = apiKey.trim();
     if (!key) {
       error = `Paste your ${cloudProvider.name} API key first.`;
@@ -143,15 +153,21 @@
     connectingCloud = true;
     error = '';
     try {
-      await app.saveSettings({
-        backendMode: 'external',
-        apiBaseUrl: cloudProvider.url,
-        apiKey: key,
-      });
-      const models = await api.refreshRemoteModels();
-      app.catalog = models;
+      const existing = app.settings.providers.find((p) => p.id === cloudProvider.id);
+      const profile = existing
+        ? { ...existing, baseUrl: cloudProvider.url, apiKey: key, enabled: true }
+        : createProfileFromPreset(cloudProvider.id, app.settings.providers, {
+            name: cloudProvider.name,
+            baseUrl: cloudProvider.url,
+            apiKey: key,
+            enabled: true,
+          });
+      const providers = upsertProvider(app.settings.providers, profile);
+      await app.saveSettings({ providers, defaultProvider: profile.id });
+      const updated = await app.refreshProvider(profile.id);
+      const models = updated?.providers.find((p) => p.id === profile.id)?.models ?? [];
       if (models.length) {
-        await app.saveSettings({ defaultModel: models[0].id });
+        await app.saveSettings({ defaultProvider: profile.id, defaultModel: models[0].id });
         app.toast(`Connected to ${cloudProvider.name} (${models.length} models)`, 'ok', 3500);
         onclose();
       } else {

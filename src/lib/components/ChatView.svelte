@@ -3,6 +3,7 @@
   import { fade, fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { api, errText } from '$lib/api';
+  import { createProfileFromPreset, inferPresetIdFromUrl, upsertProvider } from '$lib/providers';
   import { app } from '$lib/state.svelte';
   import { greeting } from '$lib/time';
   import type { AssistantMsg, DetectedEnvironment, UserMsg } from '$lib/types';
@@ -30,7 +31,7 @@
   let setupTab = $state<'local' | 'cloud' | null>(null);
 
   $effect(() => {
-    if (app.catalog.length === 0 && !detected && !probing) {
+    if (app.allModels.length === 0 && !detected && !probing) {
       probing = true;
       api
         .detectEnvironment()
@@ -56,14 +57,20 @@
   }
 
   async function quickConnect(name: string, url: string) {
-    if (connecting) return;
+    if (connecting || !app.settings) return;
     connecting = name;
     try {
-      await app.saveSettings({ backendMode: 'external', apiBaseUrl: url });
-      const models = await api.refreshRemoteModels();
-      app.catalog = models;
+      const presetId = inferPresetIdFromUrl(url);
+      const existing = app.settings.providers.find((p) => p.id === presetId || p.baseUrl === url);
+      const profile = existing
+        ? { ...existing, baseUrl: url, enabled: true }
+        : createProfileFromPreset(presetId, app.settings.providers, { name, baseUrl: url, enabled: true });
+      const providers = upsertProvider(app.settings.providers, profile);
+      await app.saveSettings({ providers, defaultProvider: profile.id });
+      const updated = await app.refreshProvider(profile.id);
+      const models = updated?.providers.find((p) => p.id === profile.id)?.models ?? [];
       if (models.length) {
-        await app.saveSettings({ defaultModel: models[0].id });
+        await app.saveSettings({ defaultProvider: profile.id, defaultModel: models[0].id });
         app.toast(`Connected to ${name} (${models.length} model${models.length === 1 ? '' : 's'})`, 'ok', 3000);
       } else {
         app.toast(`${name} responded, but no models are loaded yet`, 'info', 4500);
@@ -76,10 +83,12 @@
   }
 
   async function quickScanPath(folder: string, label = 'gguf') {
-    if (connecting) return;
+    if (connecting || !app.settings) return;
     connecting = label;
     try {
-      const patch: Partial<import('$lib/types').Settings> = { backendMode: 'managed', modelsDir: folder };
+      const local = app.settings.providers.find((p) => p.id === 'local') ?? createProfileFromPreset('local', app.settings.providers);
+      const providers = upsertProvider(app.settings.providers, { ...local, enabled: true });
+      const patch: Partial<import('$lib/types').Settings> = { providers, defaultProvider: 'local', modelsDir: folder };
       if (!app.settings?.llamaServerPath && detected?.llamaServerPath) {
         patch.llamaServerPath = detected.llamaServerPath;
       }
@@ -87,7 +96,7 @@
       const models = await api.scanGgufFolder(folder);
       app.catalog = models;
       if (models.length) {
-        await app.saveSettings({ defaultModel: models[0].id });
+        await app.saveSettings({ defaultProvider: 'local', defaultModel: models[0].id });
         app.toast(`Found ${models.length} GGUF model${models.length === 1 ? '' : 's'}`, 'ok', 3000);
       } else {
         app.toast('No .gguf files found in that folder', 'info', 4000);
@@ -112,7 +121,12 @@
   const lastUserIdx = $derived(conv ? conv.messages.findLastIndex((m) => m.role === 'user') : -1);
   const project = $derived(app.projects.find((p) => p.id === (conv?.projectId ?? app.draft.projectId)));
   const info = $derived(app.modelInfo);
+  const activeProvider = $derived(app.activeProvider);
+  const isExternal = $derived(activeProvider?.mode === 'external');
   const serverLine = $derived.by(() => {
+    if (isExternal && activeProvider) {
+      return { dot: app.model ? 'ready' : '', text: `${activeProvider.name} · ${info?.name ?? (app.model || 'Pick a model')}` };
+    }
     const s = app.server;
     const here = s.modelId === app.model;
     if (here && s.state === 'ready') return { dot: 'ready', text: `${info?.name ?? 'Model'} is ready` };
@@ -209,7 +223,7 @@
     </div>
     <div class="hero" in:fly={{ y: 18, duration: 480, delay: 60, easing: cubicOut }}>
       <Composer hero bind:this={heroComposer} />
-      {#if app.catalog.length === 0}
+      {#if app.allModels.length === 0}
         <div class="onboard glass-flat" in:fade={{ duration: 200 }}>
           <div class="ob-head">
             <span class="ob-title">
@@ -276,9 +290,9 @@
           <span class="dot {serverLine.dot}"></span>
           <span>{serverLine.text}</span>
           <span class="sep">·</span>
-          {#if app.server.state === 'error'}
+          {#if app.server.state === 'error' && !isExternal}
             <button class="link" onclick={() => app.openSettings('models')}>Fix in settings</button>
-          {:else if app.settings?.backendMode !== 'external'}
+          {:else if !isExternal}
             <button class="link" onclick={() => (app.serverPanelOpen = true)}>Server and logs</button>
           {:else}
             <button class="link" onclick={() => app.openSettings('models')}>Model settings</button>

@@ -81,8 +81,10 @@ impl Store {
         let conversations = dir.join(CONVERSATIONS_DIR);
         fs::create_dir_all(&conversations)
             .with_context(|| format!("creating {}", conversations.display()))?;
+        let mut settings: Settings = load_or_backup(&dir.join(SETTINGS_FILE));
+        crate::providers::migrate_settings(&mut settings);
         let inner = Inner {
-            settings: load_or_backup(&dir.join(SETTINGS_FILE)),
+            settings,
             projects: load_or_backup(&dir.join(PROJECTS_FILE)),
             models: load_or_backup(&dir.join(MODELS_FILE)),
             index: load_index(&dir),
@@ -112,10 +114,13 @@ impl Store {
     }
 
     pub fn set_settings(&self, s: &Settings) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(s).context("serialising settings")?;
+        let mut normalized = s.clone();
+        crate::providers::migrate_settings(&mut normalized);
+        crate::providers::sync_legacy_fields(&mut normalized);
+        let bytes = serde_json::to_vec_pretty(&normalized).context("serialising settings")?;
         let mut inner = self.lock();
         write_atomic(&self.dir.join(SETTINGS_FILE), &bytes)?;
-        inner.settings = s.clone();
+        inner.settings = normalized;
         Ok(())
     }
 
@@ -899,6 +904,24 @@ mod tests {
         );
         recovered.set_settings(&s).unwrap();
         assert_eq!(open(&dir).settings().user_name, "Sam");
+    }
+
+    #[test]
+    fn legacy_settings_json_migrates_on_store_open() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path()).unwrap();
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            br#"{"backendMode":"external","apiBaseUrl":"http://127.0.0.1:11434","apiKey":"","defaultModel":"llama3.2"}"#,
+        )
+        .unwrap();
+        let loaded = open(&dir).settings();
+        assert_eq!(loaded.default_provider, "ollama");
+        assert_eq!(loaded.providers.len(), 2);
+        assert_eq!(loaded.providers[0].id, "local");
+        assert_eq!(loaded.providers[1].id, "ollama");
+        assert_eq!(loaded.providers[1].base_url, "http://127.0.0.1:11434");
+        assert_eq!(loaded.providers[1].models[0].id, "llama3.2");
     }
 
     #[test]

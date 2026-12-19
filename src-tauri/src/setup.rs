@@ -389,6 +389,7 @@ impl SetupManager {
             name: starter.name.clone(),
             alias: starter.id.clone(),
             caption: format!("{} · GGUF", if starter.vision { "Vision" } else { "Q4_K_M" }),
+            provider_id: "local".into(),
             kind: "gguf".into(),
             bat: String::new(),
             bat_args: Vec::new(),

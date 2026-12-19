@@ -2,9 +2,10 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { api, errText, events } from './api';
 import { clearMarkdownCache, findArtifact } from './markdown';
+import { allAvailableModels, findModelInfo, groupedEnabledModels } from './providers';
 import type {
   AssistantMsg, Attachment, ChatEvent, ConvMeta, Conversation, Effort, McpServerView, ModelInfo,
-  Phase, Project, ServerStatus, Settings, Step, ToolStep,
+  Phase, Project, ProviderProfile, ServerStatus, Settings, Step, ToolStep,
 } from './types';
 
 export type View = 'chat' | 'project' | 'settings';
@@ -46,7 +47,7 @@ class AppState {
 
   /** The open conversation; null = a new, unsaved chat (the draft below). */
   current = $state<Conversation | null>(null);
-  draft = $state({ model: '', effort: 'auto' as Effort, mcpOff: [] as string[], projectId: null as string | null });
+  draft = $state({ providerId: '', model: '', effort: 'auto' as Effort, mcpOff: [] as string[], projectId: null as string | null });
 
   view = $state<View>('chat');
   openProjectId = $state<string | null>(null);
@@ -64,8 +65,23 @@ class AppState {
 
   #toastId = 0;
 
+  get enabledProviders(): ProviderProfile[] {
+    return (this.settings?.providers ?? []).filter((p) => p.enabled);
+  }
+  get groupedModels(): { provider: ProviderProfile; models: ModelInfo[] }[] {
+    return groupedEnabledModels(this.settings, this.catalog);
+  }
+  get allModels(): ModelInfo[] {
+    return allAvailableModels(this.settings, this.catalog);
+  }
+  get providerId(): string {
+    return this.current?.providerId || this.draft.providerId || this.settings?.defaultProvider || 'local';
+  }
+  get activeProvider(): ProviderProfile | undefined {
+    return this.settings?.providers.find((p) => p.id === this.providerId) ?? this.enabledProviders[0];
+  }
   get model(): string {
-    return this.current?.model || this.draft.model || this.settings?.defaultModel || this.catalog[0]?.id || '';
+    return this.current?.model || this.draft.model || this.settings?.defaultModel || this.allModels[0]?.id || '';
   }
   get effort(): Effort {
     return this.current?.effort || this.draft.effort;
@@ -74,7 +90,7 @@ class AppState {
     return this.current ? this.current.mcpOff : this.draft.mcpOff;
   }
   get modelInfo(): ModelInfo | undefined {
-    return this.catalog.find((m) => m.id === this.model);
+    return findModelInfo(this.settings, this.catalog, this.providerId, this.model);
   }
   get isRunning(): boolean {
     return !!this.current && this.running.has(this.current.id);
@@ -108,6 +124,7 @@ class AppState {
     this.mcp = mcp;
     running.forEach((id) => this.running.add(id));
     this.log = stripAnsi(log);
+    this.draft.providerId = settings.defaultProvider || 'local';
     this.draft.model = settings.defaultModel;
     this.draft.effort = settings.defaultEffort;
     this.applyTheme();
@@ -154,7 +171,8 @@ class AppState {
     clearMarkdownCache();
     localStorage.removeItem('lumen-last-conv');
     this.draft = {
-      model: this.settings?.defaultModel || this.catalog[0]?.id || '',
+      providerId: this.settings?.defaultProvider || 'local',
+      model: this.settings?.defaultModel || this.allModels[0]?.id || '',
       effort: this.settings?.defaultEffort ?? 'auto',
       mcpOff: [],
       projectId,
@@ -212,13 +230,19 @@ class AppState {
 
   // ---------- chat actions ----------
 
+  async refreshProvider(providerId: string): Promise<Settings | null> {
+    const next = await api.refreshProviderModels(providerId);
+    this.settings = next;
+    return next;
+  }
+
   /** Returns false when the message could not be sent (the composer then keeps the text). */
   async send(text: string, attachments: Attachment[]): Promise<boolean> {
     try {
       if (!this.current) {
         this.current = await api.startChat({
-          projectId: this.draft.projectId, model: this.draft.model, effort: this.draft.effort,
-          mcpOff: this.draft.mcpOff, text, attachments,
+          projectId: this.draft.projectId, providerId: this.draft.providerId, model: this.draft.model,
+          effort: this.draft.effort, mcpOff: this.draft.mcpOff, text, attachments,
         });
         localStorage.setItem('lumen-last-conv', this.current.id);
       } else {
@@ -257,8 +281,8 @@ class AppState {
     if (this.current) await api.stopChat(this.current.id);
   }
 
-  /** Model, effort and connector switches: on the draft for a new chat, saved for an open one. */
-  async setChatOption(patch: Partial<Pick<Conversation, 'model' | 'effort' | 'mcpOff'>>) {
+  /** Provider, model, effort and connector switches: on the draft for a new chat, saved for an open one. */
+  async setChatOption(patch: Partial<Pick<Conversation, 'providerId' | 'model' | 'effort' | 'mcpOff'>>) {
     if (!this.current) {
       Object.assign(this.draft, patch);
       return;
